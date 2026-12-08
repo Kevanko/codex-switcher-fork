@@ -28,6 +28,7 @@ import {
   Eye,
   EyeOff,
   FolderInput,
+  FilePenLine,
   KeyRound,
   Loader2,
   Monitor,
@@ -36,6 +37,7 @@ import {
   RefreshCcw,
   Search,
   Share2,
+  ShieldCheck,
   Mail,
   Settings2,
   Sparkles,
@@ -51,6 +53,7 @@ import {
 } from "lucide-react";
 import { useAccounts } from "./hooks/useAccounts";
 import { AddAccountModal, UpdateChecker, ClaudeTokenPanel, ZcodePanel } from "./components";
+import type { AddAccountDraftStatus } from "./components/AddAccountModal";
 import { GravityGrid } from "./components/GravityGrid";
 import { BackupsList } from "./components/BackupsList";
 import type { AccountWithUsage, MailCode, ClaudeTokenAccountInfo, UsageInfo, ZcodeAccountInfo } from "./types";
@@ -60,7 +63,7 @@ import {
   invokeBackend,
   isTauriRuntime,
 } from "./lib/platform";
-import { getPlanVisual } from "./lib/accountVisuals";
+import { getPlanVisual, type PlanVisual } from "./lib/accountVisuals";
 import {
   colorHex,
   loadAccountLooks,
@@ -322,6 +325,30 @@ function isStaleLogin(account: AccountWithUsage): boolean {
   return account.provider === "codex" && !account.is_active && Boolean(account.usage?.from_cache) && !account.usage?.error;
 }
 
+function needsCodexSignIn(account: AccountWithUsage): boolean {
+  if (account.provider !== "codex" || account.auth_mode !== "chat_g_p_t") return false;
+  const fault = getAccountFault(account);
+  return isStaleLogin(account) || fault === "auth_expired" || fault === "auth_revoked" ||
+    fault === "unreachable" || fault === "forbidden";
+}
+
+function isSubscriptionEnded(account: AccountWithUsage): boolean {
+  return account.provider === "codex" && Date.parse(account.subscription_expires_at ?? "") <= Date.now();
+}
+
+function getDisplayedPlan(account: AccountWithUsage, signInNeeded: boolean): PlanVisual {
+  if (signInNeeded && isSubscriptionEnded(account)) {
+    return { label: "Free", shortLabel: "Free", tone: "free", premium: false, insignia: null, colorVar: null };
+  }
+  return getPlanVisual(account);
+}
+
+function getSubscriptionSortGroup(account: AccountWithUsage, signInNeeded: boolean): number {
+  const plan = getDisplayedPlan(account, signInNeeded);
+  if (plan.premium) return 2;
+  return plan.tone === "free" && isSubscriptionEnded(account) ? 0 : 1;
+}
+
 function getAccountHealthTone(account: AccountWithUsage): "success" | "warning" | "danger" | "muted" {
   if (account.usage?.error) return isRateLimitedUsage(account) ? "warning" : "danger";
   if (isStaleLogin(account)) return "warning";
@@ -335,7 +362,7 @@ function getAccountHealthTone(account: AccountWithUsage): "success" | "warning" 
 function getRowStatus(account: AccountWithUsage): StatusFilter {
   if (account.usage?.error && !isRateLimitedUsage(account)) return "error";
   // Not "ready": the old figures say nothing about whether it signs in.
-  if (isStaleLogin(account)) return "error";
+  if (needsCodexSignIn(account)) return "error";
   const r = getRemainingPercent(account);
   if (r !== null && r <= 0) return "limit";
   return "ready";
@@ -403,12 +430,10 @@ function ResetBadge({ account, locale, size = 12 }: { account: AccountWithUsage;
 // crown for Plus, a solid gold one for Pro, two verdigris figures for Team.
 // Free and API-key accounts get nothing — absence is what makes the paid rows
 // readable at a glance.
-function PlanMark({ account, size = 13 }: { account: AccountWithUsage; size?: number }) {
-  const { insignia, tone, label } = getPlanVisual(account);
+function PlanMark({ plan, lapsed, size = 13 }: { plan: PlanVisual; lapsed: boolean; size?: number }) {
+  const { insignia, tone, label } = plan;
   if (!insignia) return null;
   // Paid period ended and not renewed: grey crown until the plan itself drops to Free.
-  const lapsed = account.provider === "codex" && Boolean(account.subscription_expires_at) &&
-    new Date(account.subscription_expires_at as string).getTime() < Date.now();
   const cls = "acc-mark acc-mark--" + (tone === "pro" ? "pro" : tone === "team" ? "team" : "plus") + (lapsed ? " is-lapsed" : "");
   const shown = lapsed ? `${label} · подписка истекла` : label;
   return (
@@ -453,8 +478,8 @@ function describeFault(
       return {
         short: ru ? "Не пускает" : "Locked out",
         detail: ru
-          ? "Сохранённый вход больше не принимают. Показаны последние цифры, которые удалось получить — авторизуйся в этом аккаунте заново."
-          : "The saved sign-in is no longer accepted. These are the last figures we managed to fetch — sign in to this account again.",
+          ? "Сохранённый вход больше не принимают. Авторизуйся в этом аккаунте заново."
+          : "The saved sign-in is no longer accepted. Sign in to this account again.",
       };
     case "auth_expired":
       return {
@@ -502,13 +527,15 @@ function AccountListRow({
 }) {
   const tone = getAccountHealthTone(account);
   const remaining = getRemainingPercent(account);
-  const planVisual = getPlanVisual(account);
+  const signInNeeded = needsCodexSignIn(account);
+  const subscriptionEnded = isSubscriptionEnded(account);
+  const planVisual = getDisplayedPlan(account, signInNeeded);
   const dead = isAccountDead(account);
   const fault = getAccountFault(account);
-  const dotColor = account.is_active ? "var(--accent)" : getDotColor(tone);
-  const isPulse = (account.is_active || tone === "warning") && !dead;
-  const tint = colorHex(look?.color);
-  const windows = getActiveResetItems(account, locale);
+  const dotColor = signInNeeded ? "var(--text-3)" : account.is_active ? "var(--accent)" : getDotColor(tone);
+  const isPulse = !signInNeeded && (account.is_active || tone === "warning") && !dead;
+  const tint = signInNeeded ? undefined : colorHex(look?.color);
+  const windows = signInNeeded ? [] : getActiveResetItems(account, locale);
 
   const maskEmail = (email: string) => {
     if (!masked) return email;
@@ -524,11 +551,12 @@ function AccountListRow({
         "acc-row",
         selected ? "is-selected" : "",
         isActiveAcc ? "is-active-acc" : "",
-        dead ? "is-dead" : "",
+        dead && !signInNeeded ? "is-dead" : "",
+        signInNeeded ? "is-signin-needed" : "",
         fault === "deactivated" ? "is-deactivated" : "",
         !planVisual.premium && !dead ? "is-free" : "",
       ].join(" ")}
-      data-tier={planVisual.premium && planVisual.colorVar ? planVisual.tone : undefined}
+      data-tier={!signInNeeded && planVisual.premium && planVisual.colorVar ? planVisual.tone : undefined}
       data-tinted={tint ? "" : undefined}
       style={tint ? ({ "--tint": tint } as CSSProperties) : undefined}
       onClick={onClick}
@@ -542,32 +570,38 @@ function AccountListRow({
       </span>
       <span className="acc-main">
         <span className="acc-top">
-          <LookIcon icon={look?.icon} color={tint} />
-          <span className={"acc-name" + (!dead && planVisual.premium && getNameTone(remaining) ? " acc-name--" + getNameTone(remaining) : "")}>{account.name}</span>
-          <PlanMark account={account} />
+          {!signInNeeded && <LookIcon icon={look?.icon} color={tint} />}
+          <span className={(!signInNeeded && !dead && planVisual.premium ? "acc-name acc-name--" + getNameTone(remaining) : "acc-name")}>{account.name}</span>
+          <PlanMark plan={planVisual} lapsed={subscriptionEnded} />
           {fault === "deactivated" && (
             <span className="acc-closed" title={describeFault("deactivated", locale).detail}>
               <Ban size={11} />{locale_label("закрыт", "closed", locale)}
             </span>
           )}
-          <ResetBadge account={account} locale={locale} />
-          {isStaleLogin(account) && (
-            <span className="acc-closed acc-stale" title={locale_label("Сохранённый вход устарел: цифры старые, нужен вход заново", "Saved sign-in aged out: old figures, sign in again", locale)}>
-              <KeyRound size={11} />{locale_label("вход", "sign-in", locale)}
+          {!signInNeeded && <ResetBadge account={account} locale={locale} />}
+          {signInNeeded && (
+            <span className="acc-signin-key" role="img"
+              aria-label={locale_label("Нужно обновить вход", "Sign-in required", locale)}
+              title={fault ? describeFault(fault, locale).short : locale_label("Нужно обновить вход", "Sign-in required", locale)}>
+              <KeyRound size={13} />
             </span>
           )}
-          {account.mail_address && (
+          {!signInNeeded && (account.has_totp_secret ? (
+            <span className="acc-totp" title={locale_label("Код из приложения-аутентификатора", "Authenticator app code", locale)}>
+              <ShieldCheck size={12} />2FA
+            </span>
+          ) : account.mail_address && (
             <span className="acc-mail" title={locale_label("Почта подключена: код входа заберём сами", "Mailbox linked: the login code is fetched for you", locale)}>
               <Mail size={12} />
             </span>
-          )}
+          ))}
           {isActiveAcc && <span className="acc-active-tag">{locale_label("активен", "active", locale)}</span>}
         </span>
         {account.email && (
           <span className="acc-sub">{maskEmail(account.email)}</span>
         )}
         {/* Shown only in "detailed" density (CSS). */}
-        <span className="acc-extra">
+        {!signInNeeded && <span className="acc-extra">
           {(() => {
             const next = getVisibleLimitWindows(account).filter((w) => w.resetsAt).sort((a, b) => (a.resetsAt ?? 0) - (b.resetsAt ?? 0))[0];
             const parts = [planVisual.label];
@@ -575,9 +609,9 @@ function AccountListRow({
             if (account.last_used_at) parts.push(formatLastUsed(account.last_used_at, locale));
             return parts.join(" · ");
           })()}
-        </span>
+        </span>}
       </span>
-      <span className="acc-right">
+      {!signInNeeded && <span className="acc-right">
         {fault ? (
           <span className="acc-fault">{describeFault(fault, locale).short}</span>
         ) : isRateLimitedUsage(account) ? (
@@ -629,7 +663,7 @@ function AccountListRow({
             </span>
           </>
         )}
-      </span>
+      </span>}
     </button>
   );
 }
@@ -1028,17 +1062,14 @@ function AccountDetailPanel({
 
   const tone = getAccountHealthTone(account);
   const remaining = getRemainingPercent(account);
-  const planVisual = getPlanVisual(account);
+  const signInNeeded = needsCodexSignIn(account);
+  const planVisual = getDisplayedPlan(account, signInNeeded);
   const isCodex = account.provider === "codex";
   const dead = isAccountDead(account);
   const fault = getAccountFault(account);
   const faultText = fault ? describeFault(fault, locale) : null;
-  const subscriptionEnded = Boolean(
-    isCodex &&
-      account.subscription_expires_at &&
-      new Date(account.subscription_expires_at).getTime() < Date.now()
-  );
-  const resetItems = getActiveResetItems(account, locale);
+  const subscriptionEnded = isSubscriptionEnded(account);
+  const resetItems = signInNeeded ? [] : getActiveResetItems(account, locale);
   const tokenExpiry = formatAuthTokenCountdown(account.auth_token_expires_at, locale);
   const needsReauth = account.auth_mode === "chat_g_p_t" && hasRecoverableAuthError(account.usage);
   const canStartSignIn = isCodex && account.auth_mode === "chat_g_p_t" &&
@@ -1057,8 +1088,8 @@ function AccountDetailPanel({
     return u.slice(0, 2) + "•".repeat(Math.max(3, u.length - 2)) + "@" + d;
   };
 
-  const dotColor = account.is_active ? "var(--accent)" : getDotColor(tone);
-  const barClass = getBarClass(account.is_active ? "success" : tone);
+  const dotColor = signInNeeded ? "var(--text-3)" : account.is_active ? "var(--accent)" : getDotColor(tone);
+  const barClass = signInNeeded ? "dcard-bar" : getBarClass(account.is_active ? "success" : tone);
 
   const limitLevel = isCodex
     ? (account.usage?.plan_type || account.plan_type || "—")
@@ -1073,15 +1104,15 @@ function AccountDetailPanel({
   return (
     <div className="detail">
       <div
-        className={"dcard" + (dead ? " is-dead" : "") + (fault === "deactivated" ? " is-deactivated" : "") + (isStaleLogin(account) ? " is-stale" : "")}
-        data-tinted={colorHex(look?.color) ? "" : undefined}
+        className={"dcard" + (dead && !signInNeeded ? " is-dead" : "") + (fault === "deactivated" ? " is-deactivated" : "") + (signInNeeded ? " is-signin-needed" : "")}
+        data-tinted={!signInNeeded && colorHex(look?.color) ? "" : undefined}
         style={colorHex(look?.color) ? ({ "--tint": colorHex(look?.color) } as CSSProperties) : undefined}
       >
         <div className={barClass} />
 
         <div className="dhead">
           <span
-            className={"st-dot" + (account.is_active && !dead ? " st-dot--pulse" : "")}
+            className={"st-dot" + (account.is_active && !dead && !signInNeeded ? " st-dot--pulse" : "")}
             style={{ width: 9, height: 9, marginTop: 7, background: dotColor, color: dotColor, flexShrink: 0 }}
           />
 
@@ -1107,17 +1138,17 @@ function AccountDetailPanel({
                 />
               ) : (
                 <span className="dhead-name-row">
-                  <LookIcon icon={look?.icon} size={18} color={colorHex(look?.color)} />
+                  {!signInNeeded && <LookIcon icon={look?.icon} size={18} color={colorHex(look?.color)} />}
                   <button
                     type="button"
                     className="dhead-name-btn"
                     onClick={() => setEditingName(true)}
                     title={t.account.rename}
                   >
-                    <span className={!dead && getNameTone(remaining) ? "acc-name--" + getNameTone(remaining) : undefined}>{account.name}</span>
+                    <span className={!signInNeeded && !dead && getNameTone(remaining) ? "acc-name--" + getNameTone(remaining) : undefined}>{account.name}</span>
                     <PencilLine size={15} className="edit-pencil" />
                   </button>
-                  <PlanMark account={account} size={18} />
+                  <PlanMark plan={planVisual} lapsed={subscriptionEnded} size={18} />
                 </span>
               )}
             </div>
@@ -1152,10 +1183,16 @@ function AccountDetailPanel({
                   background: `color-mix(in oklab, var(${planVisual.colorVar}) 12%, transparent)`,
                 } : undefined}
               >
-                <PlanMark account={account} size={11} />
+                <PlanMark plan={planVisual} lapsed={subscriptionEnded} size={11} />
                 {planVisual.label}
               </span>
-              {account.mail_address && (
+              {account.has_totp_secret ? (
+                <span className="tag tag--2fa" title={locale_label("Код из приложения-аутентификатора", "Authenticator app code", locale)}>
+                  <ShieldCheck size={11} />
+                  {account.has_login_password || account.mail_address
+                    ? locale_label("2FA · АВТОВХОД", "2FA · AUTO SIGN-IN", locale) : "2FA"}
+                </span>
+              ) : account.mail_address && (
                 <span className="tag tag--ok" title={account.mail_address}>
                   <Mail size={11} /> {locale_label("ПОЧТА · АВТОВХОД", "MAIL · AUTO SIGN-IN", locale)}
                 </span>
@@ -1164,7 +1201,7 @@ function AccountDetailPanel({
                 {account.provider === "codex" ? <Terminal size={11} /> : <Sparkles size={11} />}
                 {account.provider === "codex" ? "Codex" : "Claude"}
               </span>
-              {account.auth_mode === "chat_g_p_t" && tokenExpiry.tone !== "muted" && (
+              {!signInNeeded && account.auth_mode === "chat_g_p_t" && tokenExpiry.tone !== "muted" && (
                 <span className={"tag tag--" + (tokenExpiry.tone === "danger" ? "red" : "amber")}>
                   <KeyRound size={11} /> {tokenExpiry.label}
                 </span>
@@ -1180,7 +1217,7 @@ function AccountDetailPanel({
                 </button>
               )
               : (
-                <button type="button" className="btn btn--primary btn--md" onClick={onSwitch} disabled={switching}>
+                <button type="button" className={"btn btn--md " + (signInNeeded ? "btn--ghost" : "btn--primary")} onClick={onSwitch} disabled={switching}>
                   {switching ? <RefreshCcw size={15} className="spin" /> : <Zap size={15} />}
                   {switching ? t.sidebar.switching : t.sidebar.switch}
                 </button>
@@ -1206,17 +1243,17 @@ function AccountDetailPanel({
                 <RotateCcw size={13} /> {locale_label("Аккаунт снова работает", "Account works again", locale)}
               </button>
             )}
-            {needsReauth && fault !== "deactivated" && signInButton}
+            {(signInNeeded || needsReauth) && fault !== "deactivated" && signInButton}
           </div>
         )}
         {/* Parked account whose saved sign-in aged out: no fault, but it needs a fresh login to show live numbers. */}
-        {isCodex && account.usage?.from_cache && !faultText && (
+        {isStaleLogin(account) && !faultText && (
           <div className="banner banner--warn">
             <KeyRound size={17} />
             <div className="banner-txt">
               {locale_label(
-                "Сохранённый вход устарел — показаны прошлые цифры. Переключись на аккаунт или войди заново.",
-                "The saved sign-in has aged out — showing old numbers. Switch to the account or sign in again.",
+                "Сохранённый вход устарел. Обнови вход, чтобы увидеть актуальные лимиты.",
+                "The saved sign-in has expired. Refresh your sign-in to see current limits.",
                 locale
               )}
             </div>
@@ -1236,7 +1273,7 @@ function AccountDetailPanel({
             </div>
           </div>
         )}
-        {!account.usage?.error && !fault && !needsReauth && remaining !== null && remaining <= 0 && (
+        {!signInNeeded && !account.usage?.error && !fault && !needsReauth && remaining !== null && remaining <= 0 && (
           <div className="banner banner--warn">
             <AlertTriangle size={17} />
             <div className="banner-txt">{t.account.criticalLimit} — {t.account.waitingUsage}</div>
@@ -1246,6 +1283,7 @@ function AccountDetailPanel({
         {/* Body */}
         <div className="dbody">
           <div className="dbody-col">
+            {!signInNeeded && <>
             <div className="sec-label">
               <span className="sec-label-txt">
                 <span className="sec-label-mark">//</span>
@@ -1294,6 +1332,7 @@ function AccountDetailPanel({
                 </div>
               )}
             </div>
+            </>}
             <div className="meta">
               <div className="meta-row">
                 <span className="meta-key">{locale_label("Подписка", "Subscription", locale)}</span>
@@ -1321,7 +1360,7 @@ function AccountDetailPanel({
               {isCodex && (
                 <TotpRow key={`totp-${account.id}`} account={account} locale={locale} />
               )}
-              {isCodex && (account.usage?.reset_credits ?? 0) > 0 && (
+              {isCodex && !signInNeeded && (account.usage?.reset_credits ?? 0) > 0 && (
                 <div className="meta-row">
                   <span className="meta-key">{locale_label("Сбросы лимита", "Limit resets", locale)}</span>
                   <span className="meta-val" style={{ display: "inline-flex", alignItems: "center", gap: 5, ...((account.usage?.reset_credits_applicable ?? 0) > 0 ? { color: "var(--ok)" } : {}) }}>
@@ -1334,7 +1373,7 @@ function AccountDetailPanel({
                   </span>
                 </div>
               )}
-              {isCodex && account.usage?.credits_balance && (
+              {isCodex && !signInNeeded && account.usage?.credits_balance && (
                 <div className="meta-row">
                   <span className="meta-key">{locale_label("Кредиты", "Credits", locale)}</span>
                   <span className="meta-val">
@@ -1357,10 +1396,10 @@ function AccountDetailPanel({
                   {isCodex ? tokenExpiry.label : locale_label("OAuth / автообновление", "OAuth / auto-refresh", locale)}
                 </span>
               </div>
-              <div className="meta-row">
+              {!signInNeeded && <div className="meta-row">
                 <span className="meta-key">{locale_label("Уровень лимита", "Limit tier", locale)}</span>
                 <span className="meta-val">{limitLevel}</span>
-              </div>
+              </div>}
               {/* Codex exposes no organisation, and echoing the plan here just
                   repeated the row above it. */}
               {!isCodex && (
@@ -1381,7 +1420,7 @@ function AccountDetailPanel({
         <div className="dfoot">
           {/* Parked Codex accounts refresh too: a usage GET uses the stored access
               token and never rotates anything. Only parked Claude stays frozen. */}
-          {account.is_active || isCodex ? (
+          {!signInNeeded && (account.is_active || isCodex ? (
             <button
               type="button"
               className={"btn btn--ghost btn--md" + (isRefreshing ? " is-busy" : "")}
@@ -1413,7 +1452,7 @@ function AccountDetailPanel({
             >
               <Database size={14} /> {locale_label("Из кэша", "Cached", locale)}
             </button>
-          )}
+          ))}
           <span className="dfoot-spacer" />
           <button
             type="button"
@@ -1886,8 +1925,11 @@ function App() {
     clearClaudeActiveSession,
   } = useAccounts();
 
-  const [isAddModalOpen, setIsAddModalOpen] = useState(false);
+  const [addProvider, setAddProvider] = useState<ProviderTab | null>(null);
+  const [codexDraft, setCodexDraft] = useState<AddAccountDraftStatus | null>(null);
+  const [claudeDraft, setClaudeDraft] = useState<AddAccountDraftStatus | null>(null);
   const [activeProvider, setActiveProvider] = useState<ProviderTab>(() => readActiveTab().activeProvider);
+  const currentDraft = activeProvider === "codex" ? codexDraft : claudeDraft;
   // Claude CLI long-lived token tab (separate from the provider account list).
   const [tabView, setTabView] = useState<"accounts" | "gateway" | "zai">(() => readActiveTab().tabView);
   // Full Claude CLI token list, loaded at startup so the tab badge + stats are
@@ -2001,7 +2043,7 @@ function App() {
       setShare(null);
       setTabView("accounts");
       setActiveProvider(account.provider);
-      setIsAddModalOpen(true);
+      setAddProvider(account.provider);
     } catch (err) {
       setShare((s) => (s ? { ...s, removing: false, error: errText(err) } : s));
     }
@@ -2352,8 +2394,25 @@ function App() {
   const autoLoginTriedRef = useRef<Record<string, number>>({});
   // State updates land a render late; the ref closes the gap between two starts.
   const autoLoginBusyRef = useRef(false);
+  const manualOAuthBusyRef = useRef(false);
+  const startManualOAuth = async (name: string) => {
+    if (manualOAuthBusyRef.current || autoLoginBusyRef.current) {
+      throw new Error(locale_label("Уже идёт другой вход. Дождись его завершения и повтори.", "Another sign-in is in progress. Wait for it to finish, then try again.", resolvedLanguage));
+    }
+    manualOAuthBusyRef.current = true;
+    try { return await startOAuthLogin(name); }
+    catch (error) {
+      manualOAuthBusyRef.current = false;
+      throw error;
+    }
+  };
+  const finishManualOAuth = () => { manualOAuthBusyRef.current = false; };
   const runAutoLogin = useCallback(async (a: AccountWithUsage) => {
     const ru = resolvedLanguage === "ru";
+    if (manualOAuthBusyRef.current) {
+      showWarmupToast(ru ? "Сейчас идёт вход из формы аккаунта." : "A sign-in from the account form is in progress.");
+      return;
+    }
     if (autoLoginBusyRef.current) return;
     autoLoginBusyRef.current = true;
     setAutoLoginId(a.id);
@@ -2377,7 +2436,7 @@ function App() {
   }, [autoRelogin, formatWarmupError, resolvedLanguage, showWarmupToast]);
 
   useEffect(() => {
-    if (autoLoginId || !isTauriRuntime()) return;
+    if (autoLoginId || manualOAuthBusyRef.current || !isTauriRuntime()) return;
     const now = Date.now();
     const next = accounts.find((a) =>
       a.provider === "codex" && a.auth_mode === "chat_g_p_t" && (a.mail_address || a.has_login_password) &&
@@ -2463,7 +2522,7 @@ function App() {
     if (statusFilter === "all") return filteredAccounts;
     return filteredAccounts.filter((a) => {
       const s = getRowStatus(a);
-      if (statusFilter === "ready") return a.is_active || s === "ready";
+      if (statusFilter === "ready") return s === "ready" || (a.is_active && !needsCodexSignIn(a));
       if (statusFilter === "limit") return s === "limit";
       if (statusFilter === "error") return s === "error";
       return true;
@@ -2473,26 +2532,31 @@ function App() {
   const sortedListAccounts = useMemo(() => {
     const statusOrder: Record<string, number> = { ready: 0, limit: 1, error: 2 };
     return [...filteredByStatus].sort((a, b) => {
-      // Accounts that need the person to fix something sink below everything
-      // else, even below the active one — they cannot be used as they are.
-      const aDead = isAccountDead(a), bDead = isAccountDead(b);
+      const aNeedsSignIn = needsCodexSignIn(a), bNeedsSignIn = needsCodexSignIn(b);
+      const aDead = isAccountDead(a) || aNeedsSignIn, bDead = isAccountDead(b) || bNeedsSignIn;
+      if (a.provider === "codex" && b.provider === "codex") {
+        const aPinned = a.is_active && !aDead, bPinned = b.is_active && !bDead;
+        if (aPinned !== bPinned) return aPinned ? -1 : 1;
+        const subscriptionOrder = getSubscriptionSortGroup(b, bNeedsSignIn) - getSubscriptionSortGroup(a, aNeedsSignIn);
+        if (subscriptionOrder !== 0) return subscriptionOrder;
+      }
+      // Within a subscription group, accounts requiring attention follow usable accounts.
       if (aDead !== bDead) return aDead ? 1 : -1;
       if (a.is_active !== b.is_active) return a.is_active ? -1 : 1;
       const aS = getRowStatus(a), bS = getRowStatus(b);
       const od = (statusOrder[aS] ?? 3) - (statusOrder[bS] ?? 3);
       if (od !== 0) return od;
-      // Usable now: paid tier first (Pro > Team > Plus > rest, lapsed counts as rest),
-      // then the most remaining quota.
+      // Within ready accounts, prefer Pro > Team > Plus, then remaining quota.
       const tier = (x: AccountWithUsage) => {
         const v = getPlanVisual(x);
         if (!v.premium) return 0;
-        if (x.subscription_expires_at && new Date(x.subscription_expires_at).getTime() < Date.now()) return 0;
         return v.tone === "pro" ? 3 : v.tone === "team" ? 2 : 1;
       };
       if (aS === "ready") {
         const dt = tier(b) - tier(a);
         if (dt !== 0) return dt;
       }
+      if (aDead && bDead) return 0;
       const aR = getRemainingPercent(a) ?? -1, bR = getRemainingPercent(b) ?? -1;
       if (aS === "limit") {
         // Exhausted: whichever comes back soonest goes first.
@@ -2515,7 +2579,7 @@ function App() {
       const found = accounts.find((a) => a.id === id);
       if (found) return found;
     }
-    const usable = accounts.filter((a) => a.provider === activeProvider && !isAccountDead(a));
+    const usable = accounts.filter((a) => a.provider === activeProvider && !isAccountDead(a) && !needsCodexSignIn(a));
     return activeAccount ?? usable[0] ?? accounts.find((a) => a.provider === activeProvider) ?? null;
   }, [selectedId, activeProvider, accounts, activeAccount]);
 
@@ -2529,14 +2593,14 @@ function App() {
     return {
       total: prov.length,
       // Transient rate limits (429) are not real failures — don't paint them red.
-      errorCount: prov.filter((a) => Boolean(a.usage?.error) && !isRateLimitedUsage(a)).length,
+      errorCount: prov.filter((a) => getRowStatus(a) === "error").length,
       nearLimitCount: prov.filter((a) => {
         const r = getRemainingPercent(a);
-        return r !== null && r <= NEAR_LIMIT_REMAINING_THRESHOLD;
+        return !needsCodexSignIn(a) && r !== null && r <= NEAR_LIMIT_REMAINING_THRESHOLD;
       }).length,
       availableCount: prov.filter((a) => {
         if (a.provider === "claude") return true;
-        if (a.usage?.error && !isRateLimitedUsage(a)) return false;
+        if (getRowStatus(a) === "error") return false;
         const r = getRemainingPercent(a);
         return r === null || r > 0;
       }).length,
@@ -2721,10 +2785,24 @@ function App() {
                 title={locale_label("Скопировать JSON всех аккаунтов", "Copy JSON of all accounts", resolvedLanguage)} onClick={() => void copyAllJson()}>
                 <Share2 size={14} />
               </button>
-              <button type="button" className="chip chip--add" onClick={() => setIsAddModalOpen(true)} title={t.sidebar.addAccount}>
-                + {locale_label("аккаунт", "account", resolvedLanguage)}
-              </button>
+              {!currentDraft && (
+                <button type="button" className="chip chip--add" onClick={() => setAddProvider(activeProvider)} title={t.sidebar.addAccount}>
+                  + {locale_label("аккаунт", "account", resolvedLanguage)}
+                </button>
+              )}
             </div>
+            {currentDraft && (
+              <button type="button" className="account-draft" onClick={() => setAddProvider(activeProvider)}>
+                <FilePenLine size={16} />
+                <span className="account-draft-text">
+                  <strong>{locale_label("Черновик аккаунта", "Account draft", resolvedLanguage)}</strong>
+                  <small>{currentDraft === "signing-in"
+                    ? locale_label("Ожидает завершения входа", "Waiting for sign-in", resolvedLanguage)
+                    : locale_label("Данные до закрытия приложения", "Kept until you close the app", resolvedLanguage)}</small>
+                </span>
+                <span className="account-draft-action">{locale_label("Продолжить", "Continue", resolvedLanguage)}</span>
+              </button>
+            )}
           </div>
 
           {networkOffline && (
@@ -2924,14 +3002,17 @@ function App() {
         />
       )}
 
-      <AddAccountModal
-        isOpen={isAddModalOpen}
-        onClose={() => setIsAddModalOpen(false)}
+      {(["codex", "claude"] as const).map((provider) => <AddAccountModal
+        key={provider}
+        isOpen={addProvider === provider}
+        onClose={() => setAddProvider((open) => open === provider ? null : open)}
+        onDraftChange={provider === "codex" ? setCodexDraft : setClaudeDraft}
         onImportFile={importFromFile}
         onImportClaudeFile={importClaudeFromFile}
         onAddClaudeFromSession={addClaudeFromActiveSession}
         onClearClaudeSession={clearClaudeActiveSession}
-        onStartOAuth={startOAuthLogin}
+        onStartOAuth={startManualOAuth}
+        onOAuthFinished={finishManualOAuth}
         onCompleteOAuth={completeOAuthLogin}
         onCancelOAuth={cancelOAuthLogin}
         onImportJson={handleImportAccountJson}
@@ -2939,9 +3020,9 @@ function App() {
         onSaveMail={setAccountMail}
         onSaveAccountPassword={(id, accountPassword) => saveSignIn(id, { accountPassword })}
         onCheckMail={checkMailLogin}
-        provider={activeProvider}
+        provider={provider}
         locale={resolvedLanguage}
-      />
+      />)}
 
       <AddAccountModal
         isOpen={reauthAccount !== null}
@@ -2952,7 +3033,8 @@ function App() {
         onImportClaudeFile={importClaudeFromFile}
         onAddClaudeFromSession={addClaudeFromActiveSession}
         onClearClaudeSession={clearClaudeActiveSession}
-        onStartOAuth={startOAuthLogin}
+        onStartOAuth={startManualOAuth}
+        onOAuthFinished={finishManualOAuth}
         onCompleteOAuth={() => {
           if (!reauthAccount) return Promise.reject(new Error("No account"));
           return completeOAuthReauth(reauthAccount.id);
@@ -3051,7 +3133,7 @@ function App() {
                 type="button"
                 className="ui-action-button is-ghost"
                 style={{ flexShrink: 0 }}
-                onClick={() => { setClaudeUnknownToast(false); setIsAddModalOpen(true); setActiveProvider("claude"); }}
+                onClick={() => { setClaudeUnknownToast(false); setAddProvider("claude"); setActiveProvider("claude"); }}
               >
                 {ru ? "Добавить новый" : "Add new"}
               </button>

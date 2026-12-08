@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import {
   ArrowUpFromLine,
   ClipboardPaste,
@@ -6,6 +6,7 @@ import {
   Copy,
   ExternalLink,
   Mail,
+  Minus,
   FolderOpen,
   KeyRound,
   ShieldCheck,
@@ -35,6 +36,8 @@ interface AddAccountModalProps {
   onStartOAuth: (name: string) => Promise<{ auth_url: string }>;
   onCompleteOAuth: () => Promise<unknown>;
   onCancelOAuth: () => Promise<void>;
+  onOAuthFinished: () => void;
+  onDraftChange?: (draft: AddAccountDraftStatus | null) => void;
   /** Paste an account someone shared (Copy as JSON) or a raw auth.json / .credentials.json. */
   onImportJson?: (contents: string, name: string) => Promise<unknown>;
   /** Fetch the newest login code from a mailbox (saved on the account, or typed in). */
@@ -54,6 +57,8 @@ interface AddAccountModalProps {
 }
 
 type Tab = "oauth" | "import" | "auto" | "paste";
+export type AddAccountDraftStatus = "editing" | "signing-in";
+const MAIL_CODE_LIFETIME = 10 * 60 * 1000;
 
 export function AddAccountModal({
   isOpen,
@@ -65,6 +70,8 @@ export function AddAccountModal({
   onStartOAuth,
   onCompleteOAuth,
   onCancelOAuth,
+  onOAuthFinished,
+  onDraftChange,
   onImportJson,
   onFetchCode,
   onSaveMail,
@@ -77,7 +84,12 @@ export function AddAccountModal({
   provider = "codex",
   lockedAccountName,
 }: AddAccountModalProps) {
-  const [activeTab, setActiveTab] = useState<Tab>("oauth");
+  const isReauthorize = mode === "reauthorize";
+  const isClaude = provider === "claude" && !isReauthorize;
+  const initialTab = isClaude ? "auto" : "oauth";
+  const [activeTab, setActiveTab] = useState<Tab>(initialTab);
+  const titleId = useId();
+  const dialogRef = useRef<HTMLDialogElement>(null);
   const [name, setName] = useState("");
   const [fileSource, setFileSource] = useState<FileSource | null>(null);
   const [loading, setLoading] = useState(false);
@@ -92,14 +104,37 @@ export function AddAccountModal({
   const [accountPass, setAccountPass] = useState("");
   const [loginCode, setLoginCode] = useState<MailCode | null>(null);
   const [codeCopied, setCodeCopied] = useState(false);
+  const [confirmDiscard, setConfirmDiscard] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
+  const cancelRequested = useRef(false);
   const loginStartedAt = useRef(0);
   const useSavedMail = Boolean(mailAccountId && savedMailAddress);
   const canFetchCode = Boolean(onFetchCode) && (useSavedMail || (mailAddr.trim() && mailPass));
+  const busy = loading || oauthPending || cancelling;
+  const hasDraft = Boolean(name.trim() || fileSource || pasted.trim() || mailAddr.trim() || mailPass || accountPass || busy);
+  const draftStatus = hasDraft ? (oauthPending ? "signing-in" : "editing") : null;
+
+  useEffect(() => { onDraftChange?.(draftStatus); }, [draftStatus, onDraftChange]);
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (isOpen && dialog && !dialog.open) dialog.showModal();
+    return () => { if (dialog?.open) dialog.close(); };
+  }, [isOpen]);
+
+  useEffect(() => {
+    if (!loginCode?.received_at) return;
+    const remaining = loginCode.received_at * 1000 + MAIL_CODE_LIFETIME - Date.now();
+    const id = window.setTimeout(() => setLoginCode(null), Math.max(0, remaining));
+    return () => window.clearTimeout(id);
+  }, [loginCode]);
 
   // While the browser login is open, watch the mailbox for the code OpenAI sends.
   useEffect(() => {
-    if (!oauthPending || !canFetchCode || !onFetchCode) return;
+    if (!oauthPending || cancelling || !canFetchCode || !onFetchCode) return;
     let stop = false;
+    let timer: number | undefined;
+    let lastCode: string | undefined;
     const tick = async () => {
       try {
         const c = await onFetchCode({
@@ -108,22 +143,21 @@ export function AddAccountModal({
           password: mailPass,
           since: loginStartedAt.current - 60,
         });
-        if (stop || !c) return;
-        setLoginCode((prev) => {
-          if (prev?.code === c.code) return prev;
-          void navigator.clipboard.writeText(c.code).then(() => setCodeCopied(true)).catch(() => {});
-          return c;
-        });
-      } catch { /* mailbox hiccup — try again on the next tick */ }
+        if (stop || !c?.received_at || c.received_at * 1000 + MAIL_CODE_LIFETIME <= Date.now()) return;
+        const key = `${c.received_at}:${c.code}`;
+        if (key === lastCode) return;
+        lastCode = key;
+        setLoginCode(c);
+        setCodeCopied(false);
+        void navigator.clipboard.writeText(c.code).then(() => { if (!stop) setCodeCopied(true); }).catch(() => {});
+      } catch { /* Retry temporary mailbox failures. */ }
+      finally { if (!stop) timer = window.setTimeout(() => void tick(), 4000); }
     };
     void tick();
-    const id = window.setInterval(() => void tick(), 4000);
-    return () => { stop = true; window.clearInterval(id); };
-  }, [oauthPending, canFetchCode, onFetchCode, useSavedMail, mailAccountId, mailAddr, mailPass]);
+    return () => { stop = true; window.clearTimeout(timer); };
+  }, [oauthPending, cancelling, canFetchCode, onFetchCode, useSavedMail, mailAccountId, mailAddr, mailPass]);
   const tauriRuntime = isTauriRuntime();
   const t = translations[locale];
-  const isReauthorize = mode === "reauthorize";
-  const isClaude = provider === "claude" && !isReauthorize;
   const ru = locale === "ru";
 
   useEffect(() => {
@@ -138,20 +172,8 @@ export function AddAccountModal({
     }
   }, [isOpen, isReauthorize, lockedAccountName]);
 
-  useEffect(() => {
-    if (isOpen && !isReauthorize) {
-      setActiveTab(isClaude ? "auto" : "oauth");
-      setPasted("");
-      setName("");
-      setFileSource(null);
-      setError(null);
-      setAuthUrl("");
-      setOauthPending(false);
-      setCopied(false);
-    }
-  }, [isOpen, isClaude, isReauthorize]);
-
   const resetForm = () => {
+    setActiveTab(initialTab);
     setName(isReauthorize && lockedAccountName ? lockedAccountName : "");
     setFileSource(null);
     setError(null);
@@ -166,17 +188,45 @@ export function AddAccountModal({
     setAccountPass("");
     setLoginCode(null);
     setCodeCopied(false);
+    setConfirmDiscard(false);
   };
 
-  const handleClose = () => {
-    if (oauthPending) void onCancelOAuth();
+  const finishForm = () => {
     resetForm();
     onClose();
+  };
+
+  const minimize = () => {
+    setConfirmDiscard(false);
+    onClose();
+  };
+
+  const discard = () => {
+    if (loading || cancelling) return;
+    if (oauthPending) {
+      cancelRequested.current = true;
+      setCancelling(true);
+      void onCancelOAuth();
+      return;
+    }
+    finishForm();
+  };
+
+  const dismiss = () => {
+    if (!isReauthorize) minimize();
+    else if (!loading && !cancelling) discard();
+  };
+
+  const selectTab = (tab: Tab) => {
+    setActiveTab(tab);
+    setError(null);
+    setConfirmDiscard(false);
   };
 
   const handleOAuthLogin = async () => {
     const accountName = (isReauthorize && lockedAccountName ? lockedAccountName : name).trim();
     if (!accountName) { setError(t.addAccount.enterName); return; }
+    let ownsOAuth = false;
     try {
       setLoading(true);
       setError(null);
@@ -190,6 +240,7 @@ export function AddAccountModal({
         }
       }
       const info = await onStartOAuth(accountName);
+      ownsOAuth = true;
       setAuthUrl(info.auth_url);
       loginStartedAt.current = Math.floor(Date.now() / 1000);
       setLoginCode(null);
@@ -214,11 +265,24 @@ export function AddAccountModal({
           return;
         }
       }
-      handleClose();
+      finishForm();
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (cancelRequested.current) finishForm();
+      else {
+        const message = err instanceof Error ? err.message : String(err);
+        setError(message.includes("OAuth login timed out")
+          ? (ru ? "Ссылка входа истекла. Создайте новую и продолжите с сохранёнными полями." : "The sign-in link expired. Generate a new link to continue with the same details.")
+          : message);
+      }
+    } finally {
+      if (ownsOAuth) onOAuthFinished();
+      cancelRequested.current = false;
+      setCancelling(false);
       setLoading(false);
       setOauthPending(false);
+      setAuthUrl("");
+      setCopied(false);
+      setLoginCode(null);
     }
   };
 
@@ -245,7 +309,7 @@ export function AddAccountModal({
       } else {
         await onImportFile(fileSource, name.trim());
       }
-      handleClose();
+      finishForm();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
       setLoading(false);
@@ -258,7 +322,7 @@ export function AddAccountModal({
       setLoading(true);
       setError(null);
       await onAddClaudeFromSession(name.trim());
-      handleClose();
+      finishForm();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
       setLoading(false);
@@ -272,7 +336,7 @@ export function AddAccountModal({
       setLoading(true);
       setError(null);
       await onImportJson(pasted, name.trim());
-      handleClose();
+      finishForm();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
       setLoading(false);
@@ -300,20 +364,18 @@ export function AddAccountModal({
     return t.addAccount.importAccount;
   };
 
-  const submitDisabled = loading || (!isClaude && activeTab === "oauth" && oauthPending);
+  const submitDisabled = busy || confirmDiscard;
 
   return (
-    <div
-      className="config-overlay"
-      onMouseDown={(e) => { if (e.target === e.currentTarget) handleClose(); }}
+    <dialog
+      ref={dialogRef}
+      className="config-panel add-account-panel"
+      aria-labelledby={titleId}
+      onCancel={(event) => { event.preventDefault(); dismiss(); }}
     >
-      <div
-        className="config-panel add-account-panel fade-up"
-        onMouseDown={(e) => e.stopPropagation()}
-      >
         <div className="config-header">
           <div>
-            <h2>
+            <h2 id={titleId}>
               {isReauthorize
                 ? t.addAccount.reauthTitle
                 : isClaude
@@ -328,8 +390,10 @@ export function AddAccountModal({
                   : t.addAccount.subtitle}
             </p>
           </div>
-          <button type="button" className="ui-icon-button" onClick={handleClose} title={t.common.close}>
-            <X size={16} />
+          <button type="button" className="ui-icon-button" onClick={dismiss}
+            disabled={isReauthorize && (loading || cancelling)}
+            title={!isReauthorize && hasDraft ? (ru ? "Свернуть" : "Minimize") : t.common.close}>
+            {!isReauthorize && hasDraft ? <Minus size={16} /> : <X size={16} />}
           </button>
         </div>
 
@@ -340,20 +404,16 @@ export function AddAccountModal({
               <button
                 type="button"
                 className={`ui-segment-button add-account-tab ${activeTab === "oauth" ? "is-selected" : ""}`}
-                onClick={() => {
-                  if (oauthPending) { void onCancelOAuth().catch(() => {}); setOauthPending(false); setLoading(false); }
-                  setActiveTab("oauth"); setError(null);
-                }}
+                onClick={() => selectTab("oauth")}
+                disabled={busy}
               >
                 <ShieldCheck size={16} /><span>{t.addAccount.oauthTab}</span>
               </button>
               <button
                 type="button"
                 className={`ui-segment-button add-account-tab ${activeTab === "import" ? "is-selected" : ""}`}
-                onClick={() => {
-                  if (oauthPending) { void onCancelOAuth().catch(() => {}); setOauthPending(false); setLoading(false); }
-                  setActiveTab("import"); setError(null);
-                }}
+                onClick={() => selectTab("import")}
+                disabled={busy}
               >
                 <ArrowUpFromLine size={16} /><span>{t.addAccount.importTab}</span>
               </button>
@@ -361,10 +421,8 @@ export function AddAccountModal({
                 <button
                   type="button"
                   className={`ui-segment-button add-account-tab ${activeTab === "paste" ? "is-selected" : ""}`}
-                  onClick={() => {
-                    if (oauthPending) { void onCancelOAuth().catch(() => {}); setOauthPending(false); setLoading(false); }
-                    setActiveTab("paste"); setError(null);
-                  }}
+                  onClick={() => selectTab("paste")}
+                  disabled={busy}
                 >
                   <ClipboardPaste size={16} /><span>{ru ? "Вставить JSON" : "Paste JSON"}</span>
                 </button>
@@ -378,14 +436,16 @@ export function AddAccountModal({
               <button
                 type="button"
                 className={`ui-segment-button add-account-tab ${activeTab === "auto" ? "is-selected" : ""}`}
-                onClick={() => { setActiveTab("auto"); setError(null); }}
+                onClick={() => selectTab("auto")}
+                disabled={busy}
               >
                 <Zap size={16} /><span>{ru ? "Авто" : "Auto"}</span>
               </button>
               <button
                 type="button"
                 className={`ui-segment-button add-account-tab ${activeTab === "import" ? "is-selected" : ""}`}
-                onClick={() => { setActiveTab("import"); setError(null); }}
+                onClick={() => selectTab("import")}
+                disabled={busy}
               >
                 <ArrowUpFromLine size={16} /><span>{ru ? "Из файла" : "From file"}</span>
               </button>
@@ -393,10 +453,8 @@ export function AddAccountModal({
                 <button
                   type="button"
                   className={`ui-segment-button add-account-tab ${activeTab === "paste" ? "is-selected" : ""}`}
-                  onClick={() => {
-                    if (oauthPending) { void onCancelOAuth().catch(() => {}); setOauthPending(false); setLoading(false); }
-                    setActiveTab("paste"); setError(null);
-                  }}
+                  onClick={() => selectTab("paste")}
+                  disabled={busy}
                 >
                   <ClipboardPaste size={16} /><span>{ru ? "Вставить JSON" : "Paste JSON"}</span>
                 </button>
@@ -422,7 +480,7 @@ export function AddAccountModal({
               onChange={(e) => setName(e.target.value)}
               placeholder={t.addAccount.namePlaceholder}
               className="ui-input"
-              readOnly={isReauthorize}
+              readOnly={isReauthorize || busy}
             />
           </label>
 
@@ -558,15 +616,15 @@ export function AddAccountModal({
                 <div className="mail-box">
                   <div className="mail-box-title"><Mail size={14} />{ru ? "Данные для входа (необязательно)" : "Sign-in details (optional)"}</div>
                   <input type="text" className="ui-input" value={mailAddr} onChange={(e) => { const sp = splitMailInput(e.target.value); if (sp) { setMailAddr(sp.address); setMailPass(sp.password); } else setMailAddr(e.target.value); }}
-                    placeholder={ru ? "Логин (email аккаунта)" : "Account email"} aria-label={ru ? "Логин аккаунта" : "Account email"} autoComplete="off" spellCheck={false} />
+                    placeholder={ru ? "Логин (email аккаунта)" : "Account email"} aria-label={ru ? "Логин аккаунта" : "Account email"} autoComplete="off" spellCheck={false} readOnly={busy} />
                   {onSaveAccountPassword && (
                     <input type="password" className="ui-input" value={accountPass} onChange={(e) => setAccountPass(e.target.value)}
                       placeholder={ru ? "Пароль аккаунта OpenAI" : "OpenAI account password"}
-                      aria-label={ru ? "Пароль аккаунта OpenAI" : "OpenAI account password"} autoComplete="new-password" />
+                      aria-label={ru ? "Пароль аккаунта OpenAI" : "OpenAI account password"} autoComplete="new-password" readOnly={busy} />
                   )}
                   <input type="password" className="ui-input" value={mailPass} onChange={(e) => setMailPass(e.target.value)}
                     placeholder={ru ? "Пароль почты для кодов" : "Mailbox password for codes"}
-                    aria-label={ru ? "Пароль почты для кодов" : "Mailbox password for codes"} autoComplete="new-password" />
+                    aria-label={ru ? "Пароль почты для кодов" : "Mailbox password for codes"} autoComplete="new-password" readOnly={busy} />
                   <p>{ru ? "Код придёт сам и скопируется в буфер. Почта и пароль хранятся только на этом компьютере." : "The code is fetched and copied for you. Mailbox and password stay on this computer."}</p>
                 </div>
               ))}
@@ -592,7 +650,10 @@ export function AddAccountModal({
                       <span className="mail-code-n">{loginCode.code}</span>
                       <span className="mail-code-h">{codeCopied ? <><Check size={13} />{ru ? "скопирован" : "copied"}</> : (ru ? "из письма" : "from the email")}</span>
                       <button type="button" className="ui-icon-button" title={ru ? "Скопировать" : "Copy"}
-                        onClick={() => void navigator.clipboard.writeText(loginCode.code).then(() => setCodeCopied(true))}>
+                        onClick={() => {
+                          if ((loginCode.received_at ?? 0) * 1000 + MAIL_CODE_LIFETIME <= Date.now()) return;
+                          void navigator.clipboard.writeText(loginCode.code).then(() => setCodeCopied(true)).catch(() => {});
+                        }}>
                         <Copy size={15} />
                       </button>
                     </>
@@ -662,22 +723,34 @@ export function AddAccountModal({
               <X size={16} />{error}
             </div>
           )}
+        </div>
 
-          <div className="modal-footer">
-            <button type="button" className="ui-action-button is-ghost" onClick={handleClose}>
-              {t.common.cancel}
+        <div className="add-account-actions">
+          {!isReauthorize && confirmDiscard && (
+            <div className="inline-alert is-warning" role="status">
+              {ru ? "Удалить введённые данные и закрыть черновик?" : "Discard the entered details and close the draft?"}
+            </div>
+          )}
+          <div className="modal-footer add-account-footer">
+            {!isReauthorize && hasDraft && !confirmDiscard && (
+              <button type="button" className="ui-action-button is-ghost discard-draft" onClick={() => setConfirmDiscard(true)} disabled={loading || cancelling}>
+                {ru ? "Удалить черновик" : "Discard draft"}
+              </button>
+            )}
+            <button type="button" className="ui-action-button is-ghost" onClick={confirmDiscard ? () => setConfirmDiscard(false) : dismiss}
+              disabled={isReauthorize && (loading || cancelling)}>
+              {confirmDiscard ? (ru ? "Оставить черновик" : "Keep draft") : !isReauthorize && hasDraft ? (ru ? "Свернуть" : "Minimize") : t.common.cancel}
             </button>
             <button
               type="button"
               className="ui-action-button is-primary"
-              onClick={handleSubmit}
-              disabled={submitDisabled}
+              onClick={confirmDiscard ? discard : handleSubmit}
+              disabled={confirmDiscard ? loading || cancelling : submitDisabled}
             >
-              {submitLabel()}
+              {confirmDiscard ? (ru ? "Удалить" : "Discard") : submitLabel()}
             </button>
           </div>
         </div>
-      </div>
-    </div>
+    </dialog>
   );
 }

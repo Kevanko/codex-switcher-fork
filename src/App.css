@@ -31,6 +31,7 @@
   --ok: #34d399;
   --warn: #eab308;
   --bad: #f25c54;
+  --authenticator: #a7b5fa;
   --accent-soft: color-mix(in oklab, var(--accent) 16%, transparent);
   --accent-line: color-mix(in oklab, var(--accent) 38%, transparent);
   --shadow: 0 1px 0 rgba(255,255,255,.02), 0 8px 30px -12px rgba(0,0,0,.7);
@@ -56,6 +57,7 @@
   --ok: #0f9d63;
   --warn: #b07a10;
   --bad: #d8483f;
+  --authenticator: #4759a6;
   --accent-soft: color-mix(in oklab, var(--accent) 12%, transparent);
   --accent-line: color-mix(in oklab, var(--accent) 30%, transparent);
   --shadow: 0 1px 2px rgba(20,30,45,.06), 0 12px 32px -16px rgba(20,30,45,.22);
@@ -792,6 +794,37 @@ input, textarea, select { font-family: inherit; }
 .config-textarea:focus { border-color: var(--accent-line); }
 .modal-footer { display: flex; justify-content: flex-end; gap: 8px; }
 
+dialog.add-account-panel {
+  position: fixed; inset: 0; margin: auto; padding: 0;
+  color: var(--text); overscroll-behavior: contain;
+}
+dialog.add-account-panel:not([open]) { display: none; }
+dialog.add-account-panel::backdrop {
+  background: color-mix(in oklab, var(--bg) 52%, transparent);
+  backdrop-filter: blur(2px); overscroll-behavior: contain;
+}
+.add-account-panel .config-body { overscroll-behavior: contain; }
+.add-account-actions {
+  display: grid; gap: 8px; flex: none; padding: 10px 18px;
+  border-top: 1px solid var(--border);
+}
+.add-account-footer { flex-wrap: wrap; }
+.discard-draft { margin-inline-end: auto; }
+.account-draft {
+  width: 100%; padding: 8px 10px; text-align: start;
+  display: flex; align-items: center; gap: 8px;
+  border: 1px solid var(--accent-line); border-radius: var(--r-sm);
+  background: var(--accent-soft); color: var(--accent); cursor: pointer;
+}
+.account-draft:hover { background: color-mix(in oklab, var(--accent) 18%, var(--surface)); }
+.account-draft:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.account-draft > svg { flex: none; }
+.account-draft-text { min-width: 0; flex: 1; display: grid; gap: 2px; }
+.account-draft-text strong { color: var(--text); font-size: calc(12px * var(--fz, 1)); }
+.account-draft-text small, .account-draft-action { font-size: calc(11px * var(--fz, 1)); }
+.account-draft-text small { color: var(--text-2); }
+.account-draft-action { font-weight: 600; }
+
 .inline-alert {
   display: flex; align-items: center; gap: 9px; padding: 9px 13px;
   border-radius: var(--r-sm); border: 1px solid; font-size: calc(12px * var(--fz, 1));
@@ -1095,9 +1128,12 @@ html[data-idle="1"] *, html[data-idle="1"] *::before, html[data-idle="1"] *::aft
 .acc-row.is-deactivated .acc-name { color: var(--closed); text-decoration: line-through; text-decoration-thickness: 1px; }
 .acc-row.is-deactivated .acc-right { opacity: .7; }
 .acc-closed { display: inline-flex; align-items: center; gap: 3px; flex-shrink: 0; font-family: var(--mono); font-size: calc(10px * var(--fz, 1)); font-weight: 600; letter-spacing: .04em; color: var(--closed); border: 1px solid color-mix(in oklab, var(--closed) 45%, transparent); border-radius: 4px; padding: 1px 5px; }
-.acc-closed.acc-stale { color: var(--warn); border-color: color-mix(in oklab, var(--warn) 45%, transparent); }
-/* Old figures of an aged-out sign-in must not look like live quota. */
-.acc-row:has(.acc-stale) .acc-right, .dcard.is-stale .limit-block { opacity: .5; }
+.acc-row.is-signin-needed :is(.acc-name, .acc-sub, .acc-mark) { color: var(--text-2); }
+.acc-row.is-signin-needed .acc-active-tag { color: var(--text-2); }
+.acc-signin-key { display: inline-flex; flex: none; color: var(--warn); }
+.acc-totp { display: inline-flex; align-items: center; gap: 3px; flex: none; color: var(--authenticator); font: 600 calc(10px * var(--fz, 1)) var(--mono); }
+.tag--2fa { color: var(--authenticator); border-color: color-mix(in oklab, var(--authenticator) 42%, transparent); background: color-mix(in oklab, var(--authenticator) 12%, transparent); }
+.dcard.is-signin-needed :is(.dhead-name-btn, .dhead-email, .acc-mark) { color: var(--text-2); }
 .dcard.is-deactivated { filter: none; opacity: 1; border-style: dashed; border-color: color-mix(in oklab, var(--closed) 50%, transparent); }
 .dcard.is-deactivated .dhead-name-btn span { color: var(--closed); }
 
