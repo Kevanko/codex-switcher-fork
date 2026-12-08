@@ -50,7 +50,6 @@ import {
   Zap,
 } from "lucide-react";
 import { useAccounts } from "./hooks/useAccounts";
-import { splitMailInput } from "./lib/mail";
 import { AddAccountModal, UpdateChecker, ClaudeTokenPanel, ZcodePanel } from "./components";
 import { GravityGrid } from "./components/GravityGrid";
 import { BackupsList } from "./components/BackupsList";
@@ -741,89 +740,136 @@ function AccountContextMenu({
 }
 
 // ── Mailbox for login codes ───────────────────────────────────────────────────
-function MailRow({ account, locale, onSave, onSetPassword, onFetch }: {
+type SignInDetails = {
+  accountPassword?: string;
+  mailboxPassword?: string;
+  totpKey?: string;
+};
+
+function MailRow({ account, locale, onSave, onFetch }: {
   account: AccountWithUsage;
-  locale: Locale;
-  onSave: (id: string, address: string, password: string) => Promise<unknown>;
-  onSetPassword: (id: string, password: string) => Promise<unknown>;
+  locale: string;
+  onSave: (id: string, fields: SignInDetails) => Promise<unknown>;
   onFetch: (args: { accountId?: string; address?: string; password?: string; since?: number }) => Promise<MailCode | null>;
 }) {
   const [editing, setEditing] = useState(false);
-  const [addr, setAddr] = useState("");
-  const [pass, setPass] = useState("");
-  const [accPass, setAccPass] = useState("");
+  const [fields, setFields] = useState<SignInDetails>({});
   const [busy, setBusy] = useState(false);
-  const [msg, setMsg] = useState<{ text: string; bad?: boolean } | null>(null);
+  const [status, setStatus] = useState<{ text: string; error?: boolean } | null>(null);
+  const [mailCode, setMailCode] = useState<MailCode | null>(null);
   const ru = locale === "ru";
+  const inputs = [
+    { key: "accountPassword", saved: account.has_login_password, label: ru ? "Пароль аккаунта OpenAI" : "OpenAI account password" },
+    { key: "mailboxPassword", saved: Boolean(account.mail_address), label: ru ? "Пароль почты для кодов" : "Mailbox password for codes" },
+    { key: "totpKey", saved: account.has_totp_secret, label: ru ? "Ключ 2FA" : "2FA setup key" },
+  ] as const;
+
+  useEffect(() => {
+    if (!mailCode) return;
+    const validUntil = (mailCode.received_at ?? Date.now() / 1000) * 1000 + 600_000;
+    const timer = window.setTimeout(() => setMailCode(null), Math.max(0, validUntil - Date.now()));
+    return () => window.clearTimeout(timer);
+  }, [mailCode]);
+
   const save = async () => {
-    setBusy(true); setMsg(null);
-    try { await onSave(account.id, addr.trim(), pass); if (accPass) await onSetPassword(account.id, accPass); setAccPass(""); setEditing(false); setPass(""); setMsg({ text: ru ? "Почта подключена - вход проверен" : "Mailbox linked - sign-in verified" }); }
-    catch (e) { setMsg({ text: e instanceof Error ? e.message : String(e), bad: true }); }
-    finally { setBusy(false); }
-  };
-  const getCode = async () => {
-    setBusy(true); setMsg(null);
+    setBusy(true);
+    setStatus(null);
     try {
-      const c = await onFetch({ accountId: account.id });
-      if (!c) setMsg({ text: ru ? "Свежих писем с кодом нет (старше 10 минут не показываем — такой код уже не примут)" : "No fresh code email (older than 10 minutes is hidden — it would be rejected)" });
-      else {
-        await navigator.clipboard.writeText(c.code).catch(() => {});
-        const ageMin = c.received_at ? Math.max(0, Math.round((Date.now() / 1000 - c.received_at) / 60)) : null;
-        setMsg({ text: (ru ? "Код " : "Code ") + c.code + (ru ? " — скопирован" : " — copied") + (ageMin !== null ? (ru ? ` (пришёл ${ageMin} мин назад)` : ` (arrived ${ageMin} min ago)`) : "") });
-        // The code stops working ~10 minutes after it was sent: hide it then.
-        const leftMs = c.received_at ? c.received_at * 1000 + 600_000 - Date.now() : 600_000;
-        setTimeout(() => setMsg((m) => (m?.text.includes(c.code) ? null : m)), Math.max(0, leftMs));
-      }
-    } catch (e) { setMsg({ text: String(e), bad: true }); }
-    finally { setBusy(false); }
+      await onSave(account.id, fields);
+      setFields({});
+      setEditing(false);
+      setMailCode(null);
+      setStatus({ text: ru ? "Данные входа сохранены" : "Sign-in details saved" });
+    } catch (error) {
+      setStatus({ text: String(error), error: true });
+    } finally { setBusy(false); }
   };
+
+  const getCode = async () => {
+    setBusy(true);
+    setMailCode(null);
+    setStatus(null);
+    try {
+      const code = await onFetch({ accountId: account.id });
+      setMailCode(code);
+      if (!code) setStatus({ text: ru ? "Свежих писем с кодом нет" : "No fresh code email" });
+    } catch (error) {
+      setStatus({ text: String(error), error: true });
+    } finally { setBusy(false); }
+  };
+
   return (
     <>
       <div className="meta-row">
-        <span className="meta-key">{ru ? "Почта для кодов" : "Code mailbox"}</span>
+        <span className="meta-key">{ru ? "Данные для входа" : "Sign-in details"}</span>
         <span className="meta-val mail-val">
-          {account.mail_address ?? "—"}
+          <button type="button" className="btn btn--ghost btn--sm" aria-expanded={editing}
+            disabled={busy} onClick={() => { setEditing(!editing); setFields({}); }}>
+            <PencilLine size={12} /> {ru ? "Редактировать" : "Edit"}
+          </button>
           {account.mail_address && (
-            <button type="button" className="icon-btn icon-btn--xs" disabled={busy} title={ru ? "Получить код входа" : "Get login code"} onClick={() => void getCode()}>
-              <Mail size={12} />
-            </button>
-          )}
-          {account.mail_address ? (
-            <button type="button" className="icon-btn icon-btn--xs" title={ru ? "Изменить" : "Edit"} onClick={() => { setAddr(account.mail_address ?? ""); setEditing((v) => !v); }}>
-              <PencilLine size={12} />
-            </button>
-          ) : (
-            <button type="button" className="btn btn--ghost btn--sm" onClick={() => setEditing((v) => !v)}>
-              <Mail size={12} /> {ru ? "Подключить почту" : "Connect mailbox"}
+            <button type="button" className="btn btn--ghost btn--sm" disabled={busy} onClick={() => void getCode()}>
+              <Mail size={12} /> {ru ? "Получить код" : "Get code"}
             </button>
           )}
         </span>
       </div>
       {editing && (
         <div className="mail-edit">
-          <input className="ui-input" value={addr} onChange={(e) => { const sp = splitMailInput(e.target.value); if (sp) { setAddr(sp.address); setPass(sp.password); } else setAddr(e.target.value); }} placeholder={ru ? "почта  или  почта:пароль" : "mailbox  or  mailbox:password"} spellCheck={false} />
-          <input className="ui-input" type="password" value={pass} onChange={(e) => setPass(e.target.value)} placeholder={account.mail_address ? (ru ? "новый пароль (пусто - оставить)" : "new password (blank = keep)") : (ru ? "пароль от почты" : "mailbox password")} />
-          <input className="ui-input" type="password" value={accPass} onChange={(e) => setAccPass(e.target.value)} placeholder={account.has_login_password ? (ru ? "пароль аккаунта сохранён (пусто - оставить)" : "account password saved (blank = keep)") : (ru ? "пароль аккаунта OpenAI (необязательно)" : "OpenAI account password (optional)")} />
-          <button type="button" className="btn btn--primary btn--sm" disabled={busy} onClick={() => void save()}>{busy ? (ru ? "Проверяю вход…" : "Checking sign-in…") : (ru ? "Подключить" : "Link")}</button>
-          {account.mail_address && <button type="button" className="btn btn--ghost btn--sm" disabled={busy} onClick={() => { setAddr(""); void onSave(account.id, "", "").then(() => setEditing(false)); }}>{ru ? "Убрать" : "Remove"}</button>}
+          <div className="setting-hint">{ru ? "Логин аккаунта" : "Account email"} · {account.email ?? "—"}</div>
+          {account.mail_address && account.mail_address !== account.email && (
+            <div className="setting-hint">{ru ? "Ящик для кодов" : "Code mailbox"} · {account.mail_address}</div>
+          )}
+          {inputs.map(({ key, saved, label }) => (
+            <div key={key}>
+              <label>
+                {label}
+                <input className="ui-input" type="password" autoComplete="new-password" spellCheck={false}
+                  value={fields[key] ?? ""} placeholder={saved && fields[key] === undefined ? "••••••••" : undefined}
+                  onChange={(event) => {
+                    const value = event.target.value;
+                    setFields((previous) => ({ ...previous, [key]: value || undefined }));
+                  }} />
+              </label>
+              {saved && (
+                <button type="button" className="btn btn--ghost btn--sm"
+                  onClick={() => setFields((previous) => ({ ...previous, [key]: previous[key] === "" ? undefined : "" }))}>
+                  {fields[key] === "" ? (ru ? "Отменить удаление" : "Undo removal") : (ru ? "Убрать при сохранении" : "Remove on save")}
+                </button>
+              )}
+            </div>
+          ))}
+          <button type="button" className="btn btn--primary btn--sm"
+            disabled={busy || !Object.values(fields).some((value) => value !== undefined)} onClick={() => void save()}>
+            {ru ? (busy ? "Сохраняю…" : "Сохранить") : (busy ? "Saving…" : "Save")}
+          </button>
         </div>
       )}
-      {msg && <div className={"banner banner--" + (msg.bad ? "bad" : "ok")} style={{ margin: "6px 0" }}><div className="banner-txt">{msg.text}</div></div>}
+      {mailCode && (
+        <div className="meta-row">
+          <span className="meta-key">{ru ? "Код из письма" : "Email code"}</span>
+          <span className="meta-val mail-val">{mailCode.code}
+            <button type="button" className="btn btn--ghost btn--sm" onClick={() => {
+              void navigator.clipboard.writeText(mailCode.code)
+                .then(() => setStatus({ text: ru ? "Код скопирован" : "Code copied" }))
+                .catch(() => setStatus({ text: ru ? "Не удалось скопировать код" : "Could not copy the code", error: true }));
+            }}><Copy size={12} /> {ru ? "Скопировать" : "Copy"}</button>
+          </span>
+        </div>
+      )}
+      {status && <div role="status" className={"banner banner--" + (status.error ? "bad" : "ok")}><div className="banner-txt">{status.text}</div></div>}
     </>
   );
 }
 
 // Two-step setup key of an authenticator app. The key stays in the backend; this row shows the
 // current six-digit code with the seconds left, so a sign-in that asks for it can be finished.
-function TotpRow({ account, locale, onSave }: { account: AccountWithUsage; locale: string; onSave: (id: string, secret: string) => Promise<unknown> }) {
+function TotpRow({ account, locale }: { account: AccountWithUsage; locale: string }) {
   const ru = locale === "ru";
   const hasKey = Boolean(account.has_totp_secret);
   const [code, setCode] = useState<{ value: string; until: number } | null>(null);
   const [now, setNow] = useState(() => Date.now());
-  const [editing, setEditing] = useState(false);
-  const [key, setKey] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [msg, setMsg] = useState<{ text: string; bad?: boolean } | null>(null);
+  const [msg, setMsg] = useState<string | null>(null);
 
   useEffect(() => {
     if (!hasKey) {
@@ -840,7 +886,7 @@ function TotpRow({ account, locale, onSave }: { account: AccountWithUsage; local
           timer = window.setTimeout(load, next.remaining * 1000 + 200);
         })
         .catch((error) => {
-          if (!cancelled) setMsg({ text: String(error), bad: true });
+          if (!cancelled) setMsg(String(error));
         });
     };
     load();
@@ -851,21 +897,6 @@ function TotpRow({ account, locale, onSave }: { account: AccountWithUsage; local
       window.clearInterval(ticker);
     };
   }, [account.id, hasKey]);
-
-  const save = async (value: string) => {
-    setBusy(true);
-    setMsg(null);
-    try {
-      await onSave(account.id, value);
-      setEditing(false);
-      setKey("");
-      setMsg({ text: value ? (ru ? "Ключ сохранён" : "Key saved") : (ru ? "Ключ удалён" : "Key removed") });
-    } catch (error) {
-      setMsg({ text: error instanceof Error ? error.message : String(error), bad: true });
-    } finally {
-      setBusy(false);
-    }
-  };
 
   const left = code ? Math.max(0, Math.ceil((code.until - now) / 1000)) : 0;
   return (
@@ -891,37 +922,9 @@ function TotpRow({ account, locale, onSave }: { account: AccountWithUsage; local
           ) : (
             <span>{hasKey ? "…" : "—"}</span>
           )}
-          <button
-            type="button"
-            className={hasKey ? "icon-btn icon-btn--xs" : "btn btn--ghost btn--sm"}
-            title={hasKey ? (ru ? "Изменить ключ" : "Edit key") : undefined}
-            onClick={() => setEditing((value) => !value)}
-          >
-            {hasKey ? <PencilLine size={12} /> : <><KeyRound size={12} /> {ru ? "Добавить ключ 2FA" : "Add 2FA key"}</>}
-          </button>
         </span>
       </div>
-      {editing && (
-        <div className="mail-edit">
-          <input
-            className="ui-input"
-            value={key}
-            onChange={(e) => setKey(e.target.value)}
-            placeholder={ru ? "секретный ключ из приложения-аутентификатора" : "setup key from the authenticator app"}
-            spellCheck={false}
-            autoComplete="off"
-          />
-          <button type="button" className="btn btn--primary btn--sm" disabled={busy || !key.trim()} onClick={() => void save(key)}>
-            {ru ? "Сохранить" : "Save"}
-          </button>
-          {hasKey && (
-            <button type="button" className="btn btn--ghost btn--sm" disabled={busy} onClick={() => void save("")}>
-              {ru ? "Убрать" : "Remove"}
-            </button>
-          )}
-        </div>
-      )}
-      {msg && <div className={"banner banner--" + (msg.bad ? "bad" : "ok")} style={{ margin: "6px 0" }}><div className="banner-txt">{msg.text}</div></div>}
+      {msg && <div role="status" className="banner banner--bad"><div className="banner-txt">{msg}</div></div>}
     </>
   );
 }
@@ -941,9 +944,8 @@ function AccountDetailPanel({
   onDelete,
   onRename,
   onReauthorize,
-  onSaveMail,
-  onSetLoginPassword,
-  onSetTotp,
+  onSaveSignIn,
+  signInError,
   onAutoLogin,
   onClearDeactivated,
   autoLoginBusy,
@@ -966,9 +968,8 @@ function AccountDetailPanel({
   onDelete: () => void;
   onRename: (newName: string) => Promise<void>;
   onReauthorize?: () => void;
-  onSaveMail: (id: string, address: string, password: string) => Promise<unknown>;
-  onSetLoginPassword: (id: string, password: string) => Promise<unknown>;
-  onSetTotp: (id: string, secret: string) => Promise<unknown>;
+  onSaveSignIn: (id: string, fields: SignInDetails) => Promise<unknown>;
+  signInError?: string;
   onAutoLogin: () => void;
   onClearDeactivated: () => void;
   autoLoginBusy: boolean;
@@ -1040,6 +1041,14 @@ function AccountDetailPanel({
   const resetItems = getActiveResetItems(account, locale);
   const tokenExpiry = formatAuthTokenCountdown(account.auth_token_expires_at, locale);
   const needsReauth = account.auth_mode === "chat_g_p_t" && hasRecoverableAuthError(account.usage);
+  const canStartSignIn = isCodex && account.auth_mode === "chat_g_p_t" &&
+    Boolean(account.email) && Boolean(account.mail_address || account.has_login_password || account.has_totp_secret);
+  const updateSignIn = canStartSignIn && isTauriRuntime() ? onAutoLogin : onReauthorize;
+  const signInButton = updateSignIn && (
+    <button type="button" className="btn btn--primary btn--sm" disabled={autoLoginBusy} onClick={updateSignIn}>
+      {autoLoginBusy ? <Loader2 size={13} className="spin" /> : <KeyRound size={13} />} {t.account.refreshLogin}
+    </button>
+  );
 
   const maskEmail = (email: string) => {
     if (!masked) return email;
@@ -1197,16 +1206,7 @@ function AccountDetailPanel({
                 <RotateCcw size={13} /> {locale_label("Аккаунт снова работает", "Account works again", locale)}
               </button>
             )}
-            {needsReauth && fault !== "deactivated" && (account.mail_address || account.has_login_password) && (
-              <button type="button" className="btn btn--primary btn--sm" disabled={autoLoginBusy} onClick={onAutoLogin}>
-                {autoLoginBusy ? <Loader2 size={13} className="spin" /> : <Mail size={13} />} {locale_label("Войти автоматически", "Sign in automatically", locale)}
-              </button>
-            )}
-            {needsReauth && onReauthorize && (
-              <button type="button" className="btn btn--danger btn--sm" onClick={onReauthorize}>
-                <KeyRound size={13} /> {t.account.refreshLogin}
-              </button>
-            )}
+            {needsReauth && fault !== "deactivated" && signInButton}
           </div>
         )}
         {/* Parked account whose saved sign-in aged out: no fault, but it needs a fresh login to show live numbers. */}
@@ -1220,18 +1220,10 @@ function AccountDetailPanel({
                 locale
               )}
             </div>
-            {(account.mail_address || account.has_login_password) && (
-              <button type="button" className="btn btn--primary btn--sm" disabled={autoLoginBusy} onClick={onAutoLogin}>
-                {autoLoginBusy ? <Loader2 size={13} className="spin" /> : <Mail size={13} />} {locale_label("Войти автоматически", "Sign in automatically", locale)}
-              </button>
-            )}
-            {onReauthorize && (
-              <button type="button" className="btn btn--ghost btn--sm" onClick={onReauthorize}>
-                <KeyRound size={13} /> {t.account.refreshLogin}
-              </button>
-            )}
+            {signInButton}
           </div>
         )}
+        {signInError && <div role="status" className="banner banner--warn"><div className="banner-txt">{signInError}</div></div>}
         {isRateLimitedUsage(account) && !needsReauth && (
           <div className="banner banner--warn">
             <Clock size={17} />
@@ -1324,10 +1316,10 @@ function AccountDetailPanel({
                 </div>
               )}
               {isCodex && (
-                <MailRow key={account.id} account={account} locale={locale} onSave={onSaveMail} onSetPassword={onSetLoginPassword} onFetch={onFetchCode} />
+                <MailRow key={account.id} account={account} locale={locale} onSave={onSaveSignIn} onFetch={onFetchCode} />
               )}
               {isCodex && (
-                <TotpRow key={`totp-${account.id}`} account={account} locale={locale} onSave={onSetTotp} />
+                <TotpRow key={`totp-${account.id}`} account={account} locale={locale} />
               )}
               {isCodex && (account.usage?.reset_credits ?? 0) > 0 && (
                 <div className="meta-row">
@@ -1875,8 +1867,6 @@ function App() {
     importAccountsSlimText,
     exportAccountJson,
     setAccountMail,
-    setAccountLoginPassword,
-    setAccountTotpSecret,
     autoRelogin,
     checkMailLogin,
     fetchLoginCode,
@@ -2353,6 +2343,12 @@ function App() {
   // An account that dropped out and has a mailbox linked signs itself back in.
   // Anything the automation cannot do falls back to the manual "sign in again".
   const [autoLoginId, setAutoLoginId] = useState<string | null>(null);
+  const [signInErrors, setSignInErrors] = useState<Record<string, string | undefined>>({});
+  const saveSignIn = async (accountId: string, fields: SignInDetails) => {
+    await invokeBackend("save_sign_in_details", { accountId, ...fields });
+    await loadAccounts(true);
+    setSignInErrors((errors) => ({ ...errors, [accountId]: undefined }));
+  };
   const autoLoginTriedRef = useRef<Record<string, number>>({});
   // State updates land a render late; the ref closes the gap between two starts.
   const autoLoginBusyRef = useRef(false);
@@ -2361,6 +2357,7 @@ function App() {
     if (autoLoginBusyRef.current) return;
     autoLoginBusyRef.current = true;
     setAutoLoginId(a.id);
+    setSignInErrors((errors) => ({ ...errors, [a.id]: undefined }));
     showWarmupToast(ru ? `Автовход «${a.name}»…` : `Auto sign-in “${a.name}”…`);
     try {
       await autoRelogin(a.id);
@@ -2373,7 +2370,9 @@ function App() {
       const phone = raw.startsWith("PHONE:") || raw.startsWith("DEACTIVATED:");
       // Do not hammer an account that needs a human: 12 h after a phone request, 2 h otherwise.
       autoLoginTriedRef.current[a.id] = Date.now() + (phone ? 11.5 : 1.5) * 3_600_000;
-      showWarmupToast((ru ? `Автовход «${a.name}» не удался, войди вручную: ` : `Auto sign-in “${a.name}” failed, sign in manually: `) + raw.replace(/^(PHONE|DEACTIVATED):\s*/, ""), true, 9000);
+      const message = raw.replace(/^(PHONE|DEACTIVATED):\s*/, "");
+      setSignInErrors((errors) => ({ ...errors, [a.id]: message }));
+      showWarmupToast(message, true, 9000);
     } finally { autoLoginBusyRef.current = false; setAutoLoginId(null); }
   }, [autoRelogin, formatWarmupError, resolvedLanguage, showWarmupToast]);
 
@@ -2811,9 +2810,8 @@ function App() {
               onDelete={() => void handleDelete(effectiveSelectedAccount.id)}
               onRename={(newName) => renameAccount(effectiveSelectedAccount.id, newName)}
               onReauthorize={effectiveSelectedAccount.auth_mode === "chat_g_p_t" ? () => setReauthAccount(effectiveSelectedAccount) : undefined}
-              onSaveMail={setAccountMail}
-              onSetLoginPassword={setAccountLoginPassword}
-              onSetTotp={setAccountTotpSecret}
+              onSaveSignIn={saveSignIn}
+              signInError={signInErrors[effectiveSelectedAccount.id]}
               onAutoLogin={() => void runAutoLogin(effectiveSelectedAccount)}
               onClearDeactivated={() => {
                 const id = effectiveSelectedAccount.id;
@@ -2860,7 +2858,13 @@ function App() {
             onCopyEmail={() => copyAccountEmail(target)}
             onCopyJson={() => void copyAccountJson(target)}
             onToggleMask={() => toggleMask(target.id)}
-            onReauthorize={target.auth_mode === "chat_g_p_t" ? () => setReauthAccount(target) : undefined}
+            onReauthorize={target.auth_mode === "chat_g_p_t" ? () => {
+              if (isTauriRuntime() && target.email && (target.mail_address || target.has_login_password || target.has_totp_secret)) {
+                void runAutoLogin(target);
+              } else {
+                setReauthAccount(target);
+              }
+            } : undefined}
             onDelete={() => void handleDelete(target.id)}
             look={accountLooks[target.id]}
             onLookChange={(next) => updateAccountLook(target.id, next)}
@@ -2933,6 +2937,7 @@ function App() {
         onImportJson={handleImportAccountJson}
         onFetchCode={fetchLoginCode}
         onSaveMail={setAccountMail}
+        onSaveAccountPassword={(id, accountPassword) => saveSignIn(id, { accountPassword })}
         onCheckMail={checkMailLogin}
         provider={activeProvider}
         locale={resolvedLanguage}

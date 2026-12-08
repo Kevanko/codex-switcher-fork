@@ -141,8 +141,8 @@ export function BackupsList({ ru, onRestored, onToast }: Props) {
       </div>
       <div className="setting-hint" role="note">
         {ru
-          ? "Локальные снимки содержат токены и пароли в открытом виде. Для переноса используй файл копии с паролем."
-          : "Local snapshots contain plain-text tokens and passwords. Use a password-protected backup file for transfer."}
+          ? "Снимки содержат данные для входа. На Windows новые снимки защищают сохранённые пароли и 2FA для текущего пользователя. Для переноса используй файл копии с паролем."
+          : "Snapshots contain sign-in data. On Windows, new snapshots protect saved passwords and 2FA for the current user. Use a password-protected backup file for transfer."}
       </div>
       <div aria-live="polite" role="status" style={VISUALLY_HIDDEN}>{status}</div>
       {backups.length === 0 && <div className="setting-hint">{ru ? "Бэкапов пока нет." : "No backups yet."}</div>}

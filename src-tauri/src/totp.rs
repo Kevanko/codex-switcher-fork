@@ -96,9 +96,7 @@ pub(crate) async fn get_totp_code(account_id: String) -> Result<TotpCode, String
     Ok(TotpCode { code, remaining })
 }
 
-/// Saves the setup key (spaces are dropped). An empty key removes it.
-#[tauri::command]
-pub(crate) async fn set_totp_secret(account_id: String, secret: String) -> Result<(), String> {
+pub(crate) fn normalize_setup_key(secret: &str) -> Result<String, String> {
     let normalized: String = secret
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())
@@ -107,6 +105,13 @@ pub(crate) async fn set_totp_secret(account_id: String, secret: String) -> Resul
     if !normalized.is_empty() {
         decode_secret(&normalized).map_err(|e| format!("{e:#}"))?;
     }
+    Ok(normalized)
+}
+
+/// Saves the setup key (spaces are dropped). An empty key removes it.
+#[tauri::command]
+pub(crate) async fn set_totp_secret(account_id: String, secret: String) -> Result<(), String> {
+    let normalized = normalize_setup_key(&secret)?;
     with_store(|store| {
         let account = store
             .accounts

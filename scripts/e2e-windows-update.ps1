@@ -63,11 +63,19 @@ function Seed-Store {
 function Check-Store($label) {
   $s = Get-Content -Raw (Join-Path $storeDir "accounts.json") | ConvertFrom-Json
   $account = $s.accounts | Where-Object id -eq "e2e-1"
+  $details = $null
+  if ($account.protected_signin_dpapi) {
+    Add-Type -AssemblyName System.Security.Cryptography.ProtectedData
+    $sealed = [Convert]::FromBase64String($account.protected_signin_dpapi)
+    $clear = [Security.Cryptography.ProtectedData]::Unprotect($sealed, $null, [Security.Cryptography.DataProtectionScope]::CurrentUser)
+    $details = [Text.Encoding]::UTF8.GetString($clear) | ConvertFrom-Json
+  }
   foreach ($check in @(
       @{ ok = $account; what = "the Codex account" },
-      @{ ok = ($account.mail_login.address -eq "mail-e2e@example.com" -and $account.mail_login.password -eq "fixture-mail"); what = "the mailbox binding" },
-      @{ ok = ($account.login_password -eq "fixture-login"); what = "the saved sign-in password" },
-      @{ ok = ($account.totp_secret -eq "GEZDGNBV"); what = "the saved 2FA key" },
+      @{ ok = ($details -and -not $account.mail_login -and -not $account.login_password -and -not $account.totp_secret); what = "local credential encryption" },
+      @{ ok = ($details.mail_login.address -eq "mail-e2e@example.com" -and $details.mail_login.password -eq "fixture-mail"); what = "the mailbox binding" },
+      @{ ok = ($details.login_password -eq "fixture-login"); what = "the saved sign-in password" },
+      @{ ok = ($details.totp_secret -eq "GEZDGNBV"); what = "the saved 2FA key" },
       @{ ok = ($account.future_account_field -eq 42 -and $s.e2e_future_store_field.keep -eq "me"); what = "unknown store fields" },
       @{ ok = ($s.claude_token_accounts | Where-Object id -eq "t1"); what = "the Claude CLI token" },
       @{ ok = ($s.gateway_accounts | Where-Object id -eq "g1"); what = "the gateway key" })) {

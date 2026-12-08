@@ -60,6 +60,10 @@ pub fn run() {
             // OAuth account isn't silently shadowed ("connectors disabled … takes
             // precedence"). Best-effort, off the UI thread.
             std::thread::spawn(|| {
+                #[cfg(windows)]
+                if let Err(error) = auth::storage::migrate_local_sign_in_fields() {
+                    crate::applog::log("WARN", &format!("Sign-in storage migration: {error:#}"));
+                }
                 if let Err(error) = backups::snapshot_on_startup() {
                     crate::applog::log("WARN", &format!("Account backup: {error:#}"));
                 }
@@ -96,6 +100,7 @@ pub fn run() {
             import_accounts_slim_text,
             export_account_json,
             set_account_mail,
+            commands::mail::save_sign_in_details,
             check_mail_login,
             auto_relogin,
             clear_account_deactivated,

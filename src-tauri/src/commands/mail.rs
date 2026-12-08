@@ -80,6 +80,51 @@ pub async fn set_account_mail(account_id: String, address: String, password: Str
     .map_err(|e| e.to_string())
 }
 
+/// Save independently edited fields in a single store transaction. Omitted fields are kept.
+#[tauri::command]
+pub(crate) async fn save_sign_in_details(
+    account_id: String,
+    account_password: Option<String>,
+    mailbox_password: Option<String>,
+    totp_key: Option<String>,
+) -> Result<(), String> {
+    let account = get_account(&account_id).map_err(|error| error.to_string())?.ok_or("Account not found")?;
+    let address = stored_mail(&account_id).ok().map(|(address, _)| address).or(account.email);
+    let totp = totp_key.as_deref().map(crate::totp::normalize_setup_key).transpose()?;
+    let mailbox = match mailbox_password {
+        Some(password) if !password.is_empty() => {
+            let address = address.ok_or("В профиле отсутствует адрес почты")?;
+            check_mail_login(address.clone(), password.clone()).await?;
+            Some(serde_json::json!({ "address": address, "password": password }))
+        }
+        Some(_) => Some(serde_json::Value::Null),
+        None => None,
+    };
+    let changes = [
+        (super::autologin::LOGIN_PASSWORD_KEY, account_password.map(serde_json::Value::String)),
+        (MAIL_KEY, mailbox),
+        (crate::totp::KEY, totp.map(serde_json::Value::String)),
+    ];
+    with_store(|store| {
+        let account = store.accounts.iter_mut().find(|account| account.id == account_id)
+            .ok_or_else(|| anyhow::anyhow!("Account not found"))?;
+        let mut changed = false;
+        for (field, value) in changes {
+            match value {
+                Some(value) if value.is_null() || value.as_str() == Some("") => {
+                    changed |= account.extra.remove(field).is_some();
+                }
+                Some(value) if account.extra.get(field) != Some(&value) => {
+                    account.extra.insert(field.into(), value);
+                    changed = true;
+                }
+                _ => {}
+            }
+        }
+        Ok(((), changed))
+    }).map_err(|error| error.to_string())
+}
+
 /// Newest login code for a saved account. `since` (unix seconds) skips older mail.
 #[tauri::command]
 pub async fn fetch_login_code(account_id: String, since: Option<i64>) -> Result<Option<MailCode>, String> {
@@ -123,6 +168,9 @@ fn remember_host(addr: &str, host: &str) {
 
 fn imap_hosts(addr: &str) -> Result<Vec<String>, String> {
     let domain = addr.rsplit_once('@').map(|(_, d)| d.trim()).filter(|d| !d.is_empty()).ok_or("Неверный адрес почты")?;
+    if domain.eq_ignore_ascii_case("gmail.com") || domain.eq_ignore_ascii_case("googlemail.com") {
+        return Ok(vec!["imap.gmail.com".to_owned()]);
+    }
     let mut hosts: Vec<String> = Vec::new();
     if let Some(h) = WORKING_HOST.lock().unwrap_or_else(|p| p.into_inner()).as_ref().and_then(|m| m.get(addr)) {
         hosts.push(h.clone());
@@ -313,6 +361,13 @@ fn find_code(s: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gmail_credentials_go_only_to_google_imap() {
+        for address in ["example@GMAIL.com", "example@googlemail.com"] {
+            assert_eq!(super::imap_hosts(address).unwrap(), ["imap.gmail.com"]);
+        }
+    }
+
     use super::*;
 
     #[test]

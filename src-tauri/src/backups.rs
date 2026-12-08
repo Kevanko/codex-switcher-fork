@@ -1,6 +1,6 @@
 //! Snapshots of accounts.json. A restore first snapshots the current file, so the restore itself
 //! can be undone. Codex's own state is not part of a snapshot.
-//! Snapshots hold tokens and saved passwords in plain text, like accounts.json itself.
+//! Windows snapshots protect sign-in fields with DPAPI. Tokens remain sensitive.
 
 use crate::auth::{get_config_dir, with_store};
 use crate::types::AccountsStore;
@@ -51,6 +51,19 @@ pub fn create(reason: &str) -> Result<BackupInfo> {
 
 pub(crate) fn snapshot_on_startup() -> Result<()> {
     with_store(|store| {
+        #[cfg(windows)]
+        {
+            let current = root()?;
+            let legacy = get_config_dir()?.join("backups");
+            for base in std::iter::once(&current).chain((legacy != current).then_some(&legacy)) {
+                for id in ids(base)? {
+                    let path = base.join(id).join(ACCOUNTS);
+                    if let Err(error) = crate::auth::credential_storage::migrate_file(&path) {
+                        crate::applog::log("WARN", &format!("Account backup migration: {error:#}"));
+                    }
+                }
+            }
+        }
         if !store.accounts.is_empty()
             || !store.claude_token_accounts.is_empty()
             || !store.gateway_accounts.is_empty()
@@ -67,7 +80,12 @@ pub(crate) fn checkpoint(store: &AccountsStore, reason: &str) -> Result<()> {
     let bytes = serde_json::to_vec_pretty(store)?;
     if ids(&base)?.iter().any(|id| {
         id.ends_with(&format!("-{reason}"))
-            && fs::read(base.join(id).join(ACCOUNTS)).ok().as_deref() == Some(bytes.as_slice())
+            && fs::read(base.join(id).join(ACCOUNTS))
+                .ok()
+                .and_then(|saved| crate::auth::credential_storage::decode(&saved).ok())
+                .and_then(|saved| serde_json::to_vec_pretty(&saved).ok())
+                .as_deref()
+                == Some(bytes.as_slice())
     }) {
         return Ok(());
     }
@@ -116,7 +134,7 @@ pub(crate) fn snapshot(
         .prefix(".pending-")
         .tempdir_in(&base)?;
     let mut data = tempfile::NamedTempFile::new_in(staging.path())?;
-    data.write_all(&serde_json::to_vec_pretty(store)?)?;
+    data.write_all(&crate::auth::credential_storage::encode(store)?)?;
     data.as_file().sync_all()?;
     data.persist(staging.path().join(ACCOUNTS))?;
     let info = BackupInfo {
@@ -217,8 +235,8 @@ pub(crate) fn delete(id: &str) -> Result<()> {
 /// only fields it lacks are filled from the snapshot. The active accounts are not changed.
 pub(crate) fn restore(id: &str) -> Result<()> {
     let bytes = fs::read(folder(id)?.join(ACCOUNTS)).context("В бэкапе нет accounts.json")?;
-    let restored: AccountsStore =
-        serde_json::from_slice(&bytes).context("Бэкап повреждён: accounts.json не читается")?;
+    let restored: AccountsStore = crate::auth::credential_storage::decode(&bytes)
+        .context("Не удалось прочитать данные локального бэкапа")?;
     with_store(|store| {
         // Keep the accounts we are about to change, so the restore itself can be undone.
         snapshot(store, "before-restore", Some(id))?;

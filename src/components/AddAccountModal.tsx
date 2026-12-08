@@ -41,6 +41,7 @@ interface AddAccountModalProps {
   onFetchCode?: (args: { accountId?: string; address?: string; password?: string; since?: number }) => Promise<MailCode | null>;
   /** Remember the mailbox on the account once it exists. */
   onSaveMail?: (accountId: string, address: string, password: string) => Promise<unknown>;
+  onSaveAccountPassword?: (accountId: string, password: string) => Promise<unknown>;
   /** Real mailbox sign-in; rejects with a readable reason. */
   onCheckMail?: (address: string, password: string) => Promise<unknown>;
   /** Re-login of an account that already has a mailbox saved. */
@@ -67,6 +68,7 @@ export function AddAccountModal({
   onImportJson,
   onFetchCode,
   onSaveMail,
+  onSaveAccountPassword,
   onCheckMail,
   mailAccountId,
   savedMailAddress,
@@ -87,6 +89,7 @@ export function AddAccountModal({
   const [pasted, setPasted] = useState("");
   const [mailAddr, setMailAddr] = useState("");
   const [mailPass, setMailPass] = useState("");
+  const [accountPass, setAccountPass] = useState("");
   const [loginCode, setLoginCode] = useState<MailCode | null>(null);
   const [codeCopied, setCodeCopied] = useState(false);
   const loginStartedAt = useRef(0);
@@ -160,6 +163,7 @@ export function AddAccountModal({
     setPasted("");
     setMailAddr("");
     setMailPass("");
+    setAccountPass("");
     setLoginCode(null);
     setCodeCopied(false);
   };
@@ -192,7 +196,16 @@ export function AddAccountModal({
       setCodeCopied(false);
       setOauthPending(true);
       setLoading(false);
-      const done = (await onCompleteOAuth()) as { id?: string } | undefined;
+      const done = (await onCompleteOAuth()) as { id?: string; email?: string | null } | undefined;
+      if (accountPass && done?.id && onSaveAccountPassword) {
+        if (mailAddr.trim().toLowerCase() !== done.email?.toLowerCase()) {
+          setOauthPending(false);
+          setError(ru ? "Аккаунт добавлен. Адрес вошедшего аккаунта отличается от указанного, поэтому пароль не сохранён."
+            : "Account added. The sign-in email differs from the entered email, so the password was not saved.");
+          return;
+        }
+        await onSaveAccountPassword(done.id, accountPass);
+      }
       if (!useSavedMail && mailAddr.trim() && mailPass && done?.id && onSaveMail) {
         try { await onSaveMail(done.id, mailAddr.trim(), mailPass); }
         catch (e) {
@@ -543,11 +556,17 @@ export function AddAccountModal({
                 </div>
               ) : !oauthPending && (
                 <div className="mail-box">
-                  <div className="mail-box-title"><Mail size={14} />{ru ? "Почта для кодов (необязательно)" : "Mailbox for codes (optional)"}</div>
+                  <div className="mail-box-title"><Mail size={14} />{ru ? "Данные для входа (необязательно)" : "Sign-in details (optional)"}</div>
                   <input type="text" className="ui-input" value={mailAddr} onChange={(e) => { const sp = splitMailInput(e.target.value); if (sp) { setMailAddr(sp.address); setMailPass(sp.password); } else setMailAddr(e.target.value); }}
-                    placeholder="name@firstmail.ltd" autoComplete="off" spellCheck={false} />
+                    placeholder={ru ? "Логин (email аккаунта)" : "Account email"} aria-label={ru ? "Логин аккаунта" : "Account email"} autoComplete="off" spellCheck={false} />
+                  {onSaveAccountPassword && (
+                    <input type="password" className="ui-input" value={accountPass} onChange={(e) => setAccountPass(e.target.value)}
+                      placeholder={ru ? "Пароль аккаунта OpenAI" : "OpenAI account password"}
+                      aria-label={ru ? "Пароль аккаунта OpenAI" : "OpenAI account password"} autoComplete="new-password" />
+                  )}
                   <input type="password" className="ui-input" value={mailPass} onChange={(e) => setMailPass(e.target.value)}
-                    placeholder={ru ? "пароль от почты" : "mailbox password"} autoComplete="off" />
+                    placeholder={ru ? "Пароль почты для кодов" : "Mailbox password for codes"}
+                    aria-label={ru ? "Пароль почты для кодов" : "Mailbox password for codes"} autoComplete="new-password" />
                   <p>{ru ? "Код придёт сам и скопируется в буфер. Почта и пароль хранятся только на этом компьютере." : "The code is fetched and copied for you. Mailbox and password stay on this computer."}</p>
                 </div>
               ))}
@@ -562,6 +581,9 @@ export function AddAccountModal({
                     </button>
                   </span>
                 </div>
+              )}
+              {oauthPending && (useSavedMail ? savedMailAddress : mailAddr.trim()) && (
+                <div className="setting-hint">{useSavedMail ? savedMailAddress : mailAddr.trim()}</div>
               )}
               {oauthPending && canFetchCode && (
                 <div className={"mail-code" + (loginCode ? " is-ready" : "")}>

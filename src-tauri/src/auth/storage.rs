@@ -60,8 +60,8 @@ pub fn load_accounts() -> Result<AccountsStore> {
     let content = fs::read_to_string(&path)
         .with_context(|| format!("Failed to read accounts file: {}", path.display()))?;
 
-    let mut store: AccountsStore = match serde_json::from_str(&content) {
-        Ok(store) => store,
+    let mut store: AccountsStore = match serde_json::from_str::<AccountsStore>(&content) {
+        Ok(store) => super::credential_storage::decode_store(store)?,
         Err(parse_error) => {
             if let Some(repaired) = repair_known_trailing_json_corruption(&content) {
                 let backup_path = path.with_file_name(format!(
@@ -74,13 +74,13 @@ pub fn load_accounts() -> Result<AccountsStore> {
                         backup_path.display()
                     )
                 })?;
-                let store: AccountsStore = serde_json::from_str(&repaired).with_context(|| {
+                let store = super::credential_storage::decode(repaired.as_bytes()).with_context(|| {
                     format!(
                         "Failed to parse repaired accounts file after backing up {}",
                         backup_path.display()
                     )
                 })?;
-                fs::write(&path, repaired).with_context(|| {
+                fs::write(&path, super::credential_storage::encode(&store)?).with_context(|| {
                     format!("Failed to write repaired accounts file: {}", path.display())
                 })?;
                 store
@@ -96,6 +96,16 @@ pub fn load_accounts() -> Result<AccountsStore> {
     Ok(store)
 }
 
+#[cfg(windows)]
+pub(crate) fn migrate_local_sign_in_fields() -> Result<()> {
+    with_store(|_| {
+        let path = get_accounts_file()?;
+        super::credential_storage::migrate_file(&path)?;
+        super::credential_storage::migrate_file(&path.with_extension("json.bak"))?;
+        Ok(((), false))
+    })
+}
+
 /// Save the accounts store to disk
 pub fn save_accounts(store: &AccountsStore) -> Result<()> {
     let path = get_accounts_file()?;
@@ -109,7 +119,7 @@ pub fn save_accounts(store: &AccountsStore) -> Result<()> {
     }
 
     let content =
-        serde_json::to_string_pretty(&normalized).context("Failed to serialize accounts store")?;
+        super::credential_storage::encode(&normalized).context("Failed to serialize accounts store")?;
 
     let temp_path = path.with_file_name(format!(
         ".accounts.json.tmp-{}",
@@ -129,7 +139,12 @@ pub fn save_accounts(store: &AccountsStore) -> Result<()> {
     // credentials that cannot be re-derived from anything else on the machine,
     // so one generation of history is cheap insurance.
     if path.exists() {
-        let _ = fs::copy(&path, path.with_extension("json.bak"));
+        let previous = fs::read(&path)?;
+        if let Ok(previous) = super::credential_storage::decode(&previous) {
+            let backup = tempfile::NamedTempFile::new_in(path.parent().context("Missing accounts directory")?)?;
+            fs::write(backup.path(), super::credential_storage::encode(&previous)?)?;
+            backup.persist(path.with_extension("json.bak"))?;
+        }
     }
 
     // Rename straight over the destination. There used to be a remove_file here

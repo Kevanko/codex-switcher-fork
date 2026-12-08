@@ -347,6 +347,15 @@ async fn invoke_web_command(command: &str, payload: Value) -> Result<Value, Stri
             let args: AccountIdArgs = parse_args(payload)?;
             to_json(crate::commands::remove_account_and_session(args.account_id).await?)
         }
+        "save_sign_in_details" => {
+            let field = |key| payload.get(key).and_then(|value| value.as_str()).map(str::to_owned);
+            to_json(crate::commands::mail::save_sign_in_details(
+                field("accountId").unwrap_or_default(),
+                field("accountPassword"),
+                field("mailboxPassword"),
+                field("totpKey"),
+            ).await?)
+        }
         "set_account_mail" => {
             let g = |k: &str| payload.get(k).and_then(|v| v.as_str()).unwrap_or_default().to_string();
             to_json(crate::commands::set_account_mail(g("accountId"), g("address"), g("password")).await?)
@@ -553,6 +562,7 @@ mod tests {
             "export_accounts_full_encrypted_file",
             "get_gateway_key_secret",
             "get_claude_token_secret",
+            "save_sign_in_details",
             "set_account_mail",
             "fetch_login_code",
             "fetch_login_code_with",

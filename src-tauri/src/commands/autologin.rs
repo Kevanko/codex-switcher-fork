@@ -36,7 +36,7 @@ fn log(msg: &str) {
         }
     }
 }
-const LOGIN_PASSWORD_KEY: &str = "login_password";
+pub(super) const LOGIN_PASSWORD_KEY: &str = "login_password";
 
 /// Remember (or, when empty, forget) the account's own password.
 #[tauri::command]
@@ -105,6 +105,10 @@ fn fill_and_click(input_sel: Option<&str>, value: &str, button_sel: &str) -> Str
     )
 }
 
+fn can_start_relogin(has_password: bool, has_mailbox: bool, has_totp: bool) -> bool {
+    has_password || has_mailbox || has_totp
+}
+
 fn path_of(url: &tauri::Url) -> String {
     url.path().trim_end_matches('/').to_string()
 }
@@ -124,7 +128,7 @@ pub async fn auto_relogin(app: AppHandle, account_id: String) -> Result<AccountI
         return Err("Автовход работает только для аккаунтов ChatGPT".into());
     }
     let email = account.email.clone().ok_or("У аккаунта нет почты в профиле")?;
-    // Without a mailbox the password alone may be enough; a code page then goes to the person.
+    // The profile email identifies the account; mailbox access only reads email challenges.
     let mail = stored_mail_pair(&account_id).ok();
     let password = account
         .extra
@@ -132,15 +136,16 @@ pub async fn auto_relogin(app: AppHandle, account_id: String) -> Result<AccountI
         .and_then(|v| v.as_str())
         .unwrap_or_default()
         .to_string();
-    if mail.is_none() && password.is_empty() {
-        return Err("Сохрани пароль аккаунта или подключи почту для кодов - без них автовход невозможен".into());
-    }
     // Setup key of the authenticator app, when the account has one: used on a two-step page.
     let totp_secret = account
         .extra
         .get(crate::totp::KEY)
         .and_then(|v| v.as_str())
+        .filter(|secret| !secret.is_empty())
         .map(str::to_string);
+    if !can_start_relogin(!password.is_empty(), mail.is_some(), totp_secret.is_some()) {
+        return Err("Сохрани пароль аккаунта, подключи почту для кодов или добавь ключ 2FA".into());
+    }
     let mut totp_tries = 0u32;
 
     let started_at = chrono::Utc::now().timestamp();
@@ -205,9 +210,9 @@ pub async fn auto_relogin(app: AppHandle, account_id: String) -> Result<AccountI
                 h == "openai.com" || h.ends_with(".openai.com") || h == "chatgpt.com" || h.ends_with(".chatgpt.com")
             });
         if !trusted {
+            stuck_on = u.host_str().unwrap_or_default().to_string();
             if !shown {
                 shown = true;
-                stuck_on = u.host_str().unwrap_or_default().to_string();
                 let _ = win.show();
                 let _ = win.set_focus();
             }
@@ -220,7 +225,8 @@ pub async fn auto_relogin(app: AppHandle, account_id: String) -> Result<AccountI
             break;
         }
         let path = path_of(&u);
-        if path != seen_path {
+        if path != seen_path || (!stuck_on.is_empty() && !stuck_on.starts_with('/')) {
+            stuck_on.clear();
             seen_path = path.clone();
             seen_since = Instant::now();
             log(&format!("page {path}"));
@@ -243,6 +249,12 @@ pub async fn auto_relogin(app: AppHandle, account_id: String) -> Result<AccountI
                     let _ = win.eval(&fill_and_click(Some("input[name=current-password]"), &password, "button[name=intent][value=validate]"));
                 } else if password.is_empty() && acted.insert("otp".into()) {
                     let _ = win.eval(&fill_and_click(None, "", "button[name=intent][value=passwordless_login_send_otp]"));
+                    if mail.is_none() && !shown {
+                        shown = true;
+                        stuck_on = seen_path.clone();
+                        let _ = win.show();
+                        let _ = win.set_focus();
+                    }
                 } else if let Some(t) = password_tried_at {
                     // Wrong/rejected password: fall back to the one-time code.
                     if t.elapsed() > Duration::from_secs(9) && acted.insert("otp".into()) {
@@ -348,6 +360,12 @@ pub async fn auto_relogin(app: AppHandle, account_id: String) -> Result<AccountI
             "Ключ 2FA не подошёл - проверь сохранённый ключ приложения-аутентификатора".to_string()
         } else if stuck_on.contains("push-auth") || stuck_on.contains("mfa") || stuck_on.contains("passkey") || stuck_on.contains("webauthn") {
             "PHONE: на аккаунте включено подтверждение входа (push, ключ или приложение) - автовход его пройти не может. Подтверди вход в открывшемся окне или отключи это подтверждение в настройках безопасности аккаунта".to_string()
+        } else if seen_path == "/email-verification" && mail.is_none() {
+            "OpenAI запросила код из письма. Повтори вход и введи код из почты либо подключи ящик для чтения кодов".to_string()
+        } else if stuck_on == "accounts.google.com" {
+            "Подтверди вход в Google. Для этого аккаунта OpenAI запросила вход через Google".to_string()
+        } else if seen_path == "/log-in/password" && password.is_empty() {
+            "OpenAI ожидает пароль аккаунта или другой доступный способ входа. Сохрани пароль аккаунта в данных для входа или продолжи вручную".to_string()
         } else if stuck_on.contains("phone") {
             "PHONE: OpenAI просит подтвердить телефон - сделай это в открывшемся окне".to_string()
         } else if stuck_on.is_empty() {
@@ -368,4 +386,17 @@ pub async fn auto_relogin(app: AppHandle, account_id: String) -> Result<AccountI
         }
     });
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::can_start_relogin;
+
+    #[test]
+    fn saved_totp_allows_starting_sign_in_without_password_or_mailbox() {
+        assert!(can_start_relogin(false, false, true));
+        assert!(can_start_relogin(true, false, false));
+        assert!(can_start_relogin(false, true, false));
+        assert!(!can_start_relogin(false, false, false));
+    }
 }
