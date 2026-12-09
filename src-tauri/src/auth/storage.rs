@@ -484,6 +484,7 @@ pub fn update_account_chatgpt_tokens(
 
         // A fresh login proves the account is alive again.
         account.extra.remove("deactivated_at");
+        account.extra.remove(StoredAccount::SIGN_IN_ISSUE_KEY);
 
         if let Some(new_email) = email {
             account.email = Some(new_email);
@@ -537,28 +538,48 @@ pub fn update_account_claude_tokens(
     })
 }
 
-/// Persist the last successful usage snapshot for an account.
-pub fn update_account_usage_cache(account_id: &str, usage: &UsageInfo) -> Result<StoredAccount> {
+/// Persist confirmed sign-in failures separately from the last successful quota fetch.
+pub fn update_account_usage_cache(observed: &StoredAccount, usage: &UsageInfo) -> Result<()> {
+    let issue = match usage.error_kind.as_deref() {
+        Some(kind @ ("auth_revoked" | "auth_expired" | "unreachable" | "forbidden")) => Some(kind),
+        _ if usage.from_cache == Some(true) && usage.error.is_none() => Some("stale"),
+        _ => None,
+    }.filter(|_| matches!(observed.auth_data, AuthData::ChatGPT { .. }));
+    let fresh = usage.error.is_none() && usage.from_cache != Some(true) && usage.rate_limited != Some(true);
+    if issue.is_none() && !fresh {
+        return Ok(());
+    }
+
     with_store(|store| {
-        let account = store
-            .accounts
-            .iter_mut()
-            .find(|a| a.id == account_id)
-            .context("Account not found")?;
-
-        // The timestamp records the last time we actually got an answer, not the
-        // last time the numbers happened to change — an account parked at 100%
-        // used reports identical figures for days, and treating that as "stale"
-        // would be indistinguishable from an account that stopped answering.
-        let should_update = account.cached_usage.as_ref() != Some(usage);
-        if should_update {
-            account.cached_usage = Some(usage.clone());
+        let Some(account) = store.accounts.iter_mut().find(|a| a.id == observed.id) else {
+            return Ok(((), false));
+        };
+        // A reply about the previous session must not overwrite the new session's status.
+        if account.auth_data != observed.auth_data {
+            return Ok(((), false));
         }
-        account.cached_usage_updated_at = Some(Utc::now());
-
-        // Always persist: the date changed even when the figures did not.
-        Ok((account.clone(), true))
+        Ok(((), apply_usage_snapshot(account, usage, issue, fresh)))
     })
+}
+
+fn apply_usage_snapshot(account: &mut StoredAccount, usage: &UsageInfo, issue: Option<&str>, fresh: bool) -> bool {
+    let key = StoredAccount::SIGN_IN_ISSUE_KEY;
+    if let Some(issue) = issue {
+        let previous = account.extra.get(key).and_then(|value| value.as_str());
+        // Token expiration is weaker evidence than an already confirmed refusal.
+        if previous == Some(issue) || (issue == "stale" && previous.is_some()) {
+            return false;
+        }
+        account.extra.insert(key.to_owned(), serde_json::Value::String(issue.to_owned()));
+        return true;
+    }
+    if !fresh {
+        return false;
+    }
+    account.extra.remove(key);
+    account.cached_usage = Some(usage.clone());
+    account.cached_usage_updated_at = Some(Utc::now());
+    true
 }
 
 /// Sync a Claude account's stored tokens from the current .credentials.json file.
@@ -636,6 +657,9 @@ pub fn sync_codex_tokens_from_file(account_id: &str) -> Result<()> {
                         || *refresh_token != tokens.refresh_token;
 
                     if changed {
+                        if *access_token != tokens.access_token {
+                            account.extra.remove(StoredAccount::SIGN_IN_ISSUE_KEY);
+                        }
                         *id_token = tokens.id_token;
                         *access_token = tokens.access_token;
                         *refresh_token = tokens.refresh_token;
@@ -666,8 +690,29 @@ pub fn set_masked_account_ids(ids: Vec<String>) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::sweep_stale_temp_files;
+    use super::{apply_usage_snapshot, sweep_stale_temp_files, StoredAccount, UsageInfo};
     use std::fs;
+
+    #[test]
+    fn sign_in_status_survives_reload_without_replacing_last_good_usage() {
+        let mut account = StoredAccount::new_api_key("Test".to_owned(), "fixture".to_owned());
+        let mut quota = UsageInfo::empty(account.id.clone());
+        quota.primary_used_percent = Some(25.0);
+        assert!(apply_usage_snapshot(&mut account, &quota, None, true));
+        let checked_at = account.cached_usage_updated_at;
+
+        assert!(apply_usage_snapshot(&mut account, &quota, Some("auth_revoked"), false));
+        assert!(!apply_usage_snapshot(&mut account, &quota, Some("stale"), false));
+        assert!(!apply_usage_snapshot(&mut account, &quota, None, false));
+        let json = serde_json::to_string(&account).unwrap();
+        let mut reopened: StoredAccount = serde_json::from_str(&json).unwrap();
+        assert_eq!(reopened.extra[StoredAccount::SIGN_IN_ISSUE_KEY], "auth_revoked");
+        assert_eq!(reopened.cached_usage.as_ref(), Some(&quota));
+        assert_eq!(reopened.cached_usage_updated_at, checked_at);
+
+        assert!(apply_usage_snapshot(&mut reopened, &quota, None, true));
+        assert!(!reopened.extra.contains_key(StoredAccount::SIGN_IN_ISSUE_KEY));
+    }
 
     #[test]
     fn sweep_removes_only_prefixed_siblings() {

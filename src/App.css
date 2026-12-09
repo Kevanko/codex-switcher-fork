@@ -649,7 +649,7 @@ input, textarea, select { font-family: inherit; }
 
 /* ── METER ─────────────────────────────────────────────────────────────────── */
 .meter { display: block; width: 100%; background: var(--surface-3); border-radius: 20px; overflow: hidden; }
-.meter-fill { display: block; height: 100%; border-radius: 20px; transition: width .4s ease; min-width: 2px; }
+.meter-fill { display: block; height: 100%; border-radius: 20px; min-width: 2px; }
 .meter-fill--accent { background: var(--accent); }
 .meter-fill--green { background: var(--ok); }
 .meter-fill--amber { background: var(--warn); }
@@ -1042,14 +1042,13 @@ dialog.add-account-panel::backdrop {
    The coloured bar is what is LEFT; the hairline under it is how far we are
    through the window towards the reset. Quiet on purpose: it must not compete
    with the tariff bar. */
-.meter-fill { position: relative; overflow: hidden; animation: xp-fill .9s cubic-bezier(.2,.8,.2,1) both; }
+.meter-fill { position: relative; overflow: hidden; }
 .meter-fill::after {
   content: ""; position: absolute; inset: 0;
   background: linear-gradient(100deg, transparent 30%, rgba(255,255,255,.38) 50%, transparent 70%);
-  /* One shine after the fill-in, not forever: an endless sweep on every bar kept the GPU busy. */
+  /* The highlight never changes the quota fill's width. */
   transform: translateX(-120%); animation: xp-sweep 1.4s ease-in-out .9s 1 both;
 }
-@keyframes xp-fill { from { width: 0; } }
 @keyframes xp-sweep { 0%, 55% { transform: translateX(-120%); } 100% { transform: translateX(120%); } }
 
 .acc-win-bars { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
@@ -1057,7 +1056,6 @@ dialog.add-account-panel::backdrop {
 .reset-line > i {
   display: block; height: 100%; border-radius: 2px;
   background: linear-gradient(90deg, color-mix(in oklab, var(--text-3) 35%, transparent), color-mix(in oklab, var(--text-2) 75%, transparent));
-  animation: xp-fill 1.4s cubic-bezier(.2,.8,.2,1) both;
 }
 .reset-line--lg { height: 3px; margin-top: 4px; }
 .app[data-density="compact"] .reset-line { display: none; }
@@ -1074,7 +1072,7 @@ dialog.add-account-panel::backdrop {
 .acc-row.is-free .meter-fill::after { display: none; }
 
 @media (prefers-reduced-motion: reduce) {
-  .meter-fill, .meter-fill::after, .reset-line > i { animation: none; }
+  .meter-fill::after { animation: none; }
 }
 
 /* ── Mailbox for login codes ─────────────────────────────────────────────── */
@@ -1105,11 +1103,10 @@ dialog.add-account-panel::backdrop {
 .acc-row.acc-row.is-selected .acc-name.acc-name--warn { color: var(--warn); }
 .acc-row.acc-row.is-selected .acc-name.acc-name--bad { color: var(--bad); }
 .acc-win.is-blocked .meter { background: color-mix(in oklab, var(--bad) 16%, var(--surface-3)); }
-.meter-fill.is-burning { animation: xp-fill .9s cubic-bezier(.2,.8,.2,1) both; box-shadow: 0 0 6px 0 color-mix(in oklab, var(--bad) 55%, transparent); }
+.meter-fill.is-burning { box-shadow: 0 0 6px 0 color-mix(in oklab, var(--bad) 55%, transparent); }
 .meter-fill.is-burning::after { display: none; }
 @keyframes burn { 0%, 100% { box-shadow: 0 0 0 0 transparent; opacity: .85; } 50% { box-shadow: 0 0 8px 0 color-mix(in oklab, var(--bad) 70%, transparent); opacity: 1; } }
 .limit-blocked { margin-top: 4px; font-size: calc(11.5px * var(--fz, 1)); color: var(--bad); font-family: var(--mono); }
-@media (prefers-reduced-motion: reduce) { .meter-fill.is-burning { animation: none; } }
 
 /* Window not in front: freeze every running animation (set from App.tsx on blur/hide). */
 html[data-idle="1"] *, html[data-idle="1"] *::before, html[data-idle="1"] *::after { animation-play-state: paused !important; }

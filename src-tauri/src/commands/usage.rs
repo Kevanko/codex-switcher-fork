@@ -32,10 +32,10 @@ pub async fn get_usage(account_id: String, force: Option<bool>) -> Result<UsageI
         (None, Some(true)) => crate::applog::log_change(&key, "WARN", &format!("{}: sign-in refused, showing cached figures", account.name)),
         _ => crate::applog::clear_key(&key),
     }
-    // A replayed snapshot must not refresh its own timestamp, or "last updated"
-    // would claim we reached an account we could not reach.
+    if let Err(error) = update_account_usage_cache(&account, &usage) {
+        crate::applog::log_change(&format!("usage-storage:{account_id}"), "ERROR", &format!("{error:#}"));
+    }
     if usage.error.is_none() && usage.from_cache != Some(true) {
-        let _ = update_account_usage_cache(&account_id, &usage);
         // The rate-limit endpoint reports the plan the account is on *right now*.
         // Persist it so a downgrade (Team seat revoked, Plus lapsed) shows up
         // everywhere — list, tray, card — instead of the label frozen at the
@@ -103,9 +103,8 @@ pub async fn refresh_all_accounts_usage() -> Result<Vec<UsageInfo>, String> {
     let store = load_accounts().map_err(|e| e.to_string())?;
     let usage_list = refresh_all_usage(&store.accounts).await;
     for usage in &usage_list {
-        // A replayed snapshot is not a fresh answer: storing it would renew its date.
-        if usage.error.is_none() && usage.from_cache != Some(true) {
-            let _ = update_account_usage_cache(&usage.account_id, usage);
+        if let Some(account) = store.accounts.iter().find(|account| account.id == usage.account_id) {
+            let _ = update_account_usage_cache(account, usage);
         }
     }
     Ok(usage_list)

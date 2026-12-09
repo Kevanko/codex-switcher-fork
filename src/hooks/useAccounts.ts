@@ -9,10 +9,71 @@ import type {
 } from "../types";
 import { invokeBackend, type FileSource } from "../lib/platform";
 
+type SignInIssue = NonNullable<AccountInfo["last_sign_in_issue"]>;
+
+function getSignInIssue(usage: UsageInfo | undefined): SignInIssue | null {
+  switch (usage?.error_kind) {
+    case "auth_revoked":
+    case "auth_expired":
+    case "unreachable":
+    case "forbidden":
+      return usage.error_kind;
+    default:
+      return usage?.from_cache && !usage.error ? "stale" : null;
+  }
+}
+
+function usageWithSignInIssue(account: AccountInfo, issue: SignInIssue): UsageInfo {
+  return {
+    ...account.cached_usage,
+    account_id: account.id,
+    plan_type: account.cached_usage?.plan_type ?? account.plan_type,
+    primary_used_percent: account.cached_usage?.primary_used_percent ?? null,
+    primary_window_minutes: account.cached_usage?.primary_window_minutes ?? null,
+    primary_resets_at: account.cached_usage?.primary_resets_at ?? null,
+    secondary_used_percent: account.cached_usage?.secondary_used_percent ?? null,
+    secondary_window_minutes: account.cached_usage?.secondary_window_minutes ?? null,
+    secondary_resets_at: account.cached_usage?.secondary_resets_at ?? null,
+    has_credits: account.cached_usage?.has_credits ?? null,
+    unlimited_credits: account.cached_usage?.unlimited_credits ?? null,
+    credits_balance: account.cached_usage?.credits_balance ?? null,
+    error: issue === "stale" ? null : "Saved sign-in rejected",
+    error_kind: issue === "stale" ? null : issue,
+    from_cache: issue === "stale",
+    rate_limited: false,
+  };
+}
+
 function hydrateAccountUsage(account: AccountInfo): AccountWithUsage {
+  const isCodexOAuth = account.provider === "codex" && account.auth_mode === "chat_g_p_t";
+  const expiry = Date.parse(account.auth_token_expires_at ?? "");
+  const lastFetch = Date.parse(account.cached_usage_updated_at ?? "");
+  const issue = isCodexOAuth && (account.last_sign_in_issue ??
+    (!account.is_active && expiry <= Date.now() && !(lastFetch >= expiry) ? "stale" : null));
   return {
     ...account,
-    usage: account.cached_usage ?? undefined,
+    usage: issue ? usageWithSignInIssue(account, issue) : account.cached_usage ?? undefined,
+    usageLoading: false,
+  };
+}
+
+function applyUsageResult(account: AccountWithUsage, usage: UsageInfo): AccountWithUsage {
+  const codexOAuth = account.provider === "codex" && account.auth_mode === "chat_g_p_t";
+  const previousIssue = codexOAuth ? getSignInIssue(account.usage) : null;
+  const nextIssue = codexOAuth ? getSignInIssue(usage) : null;
+  const fresh = !usage.error && !usage.from_cache && !usage.rate_limited;
+  if (previousIssue && !fresh && (!nextIssue || nextIssue === "stale") && usage.error_kind !== "deactivated") {
+    return { ...account, usageWarning: false, usageLoading: false };
+  }
+  if (usage.rate_limited && account.usage && !account.usage.error) {
+    return { ...account, usageWarning: true, usageLoading: false };
+  }
+  return {
+    ...account,
+    cached_usage: fresh ? usage : account.cached_usage,
+    cached_usage_updated_at: fresh ? new Date().toISOString() : account.cached_usage_updated_at,
+    usage,
+    usageWarning: Boolean(usage.rate_limited),
     usageLoading: false,
   };
 }
@@ -133,7 +194,7 @@ export function useAccounts() {
     []
   );
 
-  const loadAccounts = useCallback(async (preserveUsage = false) => {
+  const loadAccounts = useCallback(async (preserveUsage = false, renewedAccountId?: string) => {
     try {
       setLoading(true);
       setError(null);
@@ -147,7 +208,7 @@ export function useAccounts() {
           );
           return accountList.map((a) => {
             const hydrated = hydrateAccountUsage(a);
-            const preserved = usageMap.get(a.id);
+            const preserved = a.id === renewedAccountId ? undefined : usageMap.get(a.id);
             return {
               ...hydrated,
               usage: preserved?.usage ?? hydrated.usage,
@@ -310,22 +371,7 @@ export function useAccounts() {
             const usage = usageResults.get(account.id);
             // Failed in the background with older data on screen: stop the spinner anyway.
             if (!usage) return accountIdSet.has(account.id) ? { ...account, usageLoading: false } : account;
-            if (usage.rate_limited && account.usage && !account.usage.error) {
-              // Transient 429: keep the last good data, just flag the failed refresh.
-              return { ...account, usageWarning: true, usageLoading: false };
-            }
-            return {
-              ...account,
-              cached_usage: usage,
-              // A replayed snapshot keeps the timestamp of the fetch that
-              // actually produced it, so "limits as of <date>" stays truthful.
-              cached_usage_updated_at: usage.from_cache
-                ? account.cached_usage_updated_at
-                : new Date().toISOString(),
-              usage,
-              usageWarning: Boolean(usage.rate_limited),
-              usageLoading: false,
-            };
+            return applyUsageResult(account, usage);
           })
         );
         return summary;
@@ -351,29 +397,18 @@ export function useAccounts() {
         prev.map((a) => a.id === accountId ? { ...a, usageLoading: true } : a)
       );
       usageAttemptAtRef.current[accountId] = Date.now();
+      const sessionGen = sessionGenRef.current[accountId] ?? 0;
       const usage = await invokeBackend<UsageInfo>("get_usage", { accountId, force: options?.force ?? false });
+      if ((sessionGenRef.current[accountId] ?? 0) !== sessionGen) {
+        setAccounts((prev) => prev.map((a) => a.id === accountId ? { ...a, usageLoading: false } : a));
+        return undefined;
+      }
       setNetworkOffline(false);
       if (usage.rate_limited) {
         usageBlockedUntilRef.current[accountId] = Date.now() + RATE_LIMIT_FRONTEND_BACKOFF_MS;
       }
       setAccounts((prev) =>
-        prev.map((a) => {
-          if (a.id !== accountId) return a;
-          if (usage.rate_limited && a.usage && !a.usage.error) {
-            // Transient 429: keep the last good data, just flag the failed refresh.
-            return { ...a, usageWarning: true, usageLoading: false };
-          }
-          return {
-            ...a,
-            cached_usage: usage,
-            cached_usage_updated_at: usage.from_cache
-              ? a.cached_usage_updated_at
-              : new Date().toISOString(),
-            usage,
-            usageWarning: Boolean(usage.rate_limited),
-            usageLoading: false,
-          };
-        })
+        prev.map((a) => a.id === accountId ? applyUsageResult(a, usage) : a)
       );
       return usage;
     } catch (err) {
@@ -524,6 +559,7 @@ export function useAccounts() {
   const completeOAuthReauth = useCallback(async (accountId: string) => {
     try {
       const account = await invokeBackend<AccountInfo>("complete_reauth_login", { accountId });
+      sessionGenRef.current[accountId] = (sessionGenRef.current[accountId] ?? 0) + 1;
       const accountList = await loadAccounts();
       await refreshUsage(accountList);
       return account;
@@ -556,7 +592,7 @@ export function useAccounts() {
     const account = await invokeBackend<AccountInfo>("auto_relogin", { accountId });
     sessionGenRef.current[accountId] = (sessionGenRef.current[accountId] ?? 0) + 1;
     // Only the re-logged account: a full batch per auto-login ran into 429s.
-    await loadAccounts(true);
+    await loadAccounts(true, accountId);
     await refreshSingleUsage(accountId, { force: true });
     return account;
   }, [loadAccounts, refreshSingleUsage]);

@@ -254,6 +254,8 @@ pub struct StoredAccount {
 }
 
 impl StoredAccount {
+    pub(crate) const SIGN_IN_ISSUE_KEY: &'static str = "last_sign_in_issue";
+
     /// Create a new account with API key authentication
     pub fn new_api_key(name: String, api_key: String) -> Self {
         Self {
@@ -442,7 +444,7 @@ pub enum AuthMode {
 }
 
 /// Authentication data (credentials)
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AuthData {
     /// API key authentication
@@ -593,6 +595,8 @@ pub struct AccountInfo {
     pub last_used_at: Option<DateTime<Utc>>,
     pub cached_usage: Option<UsageInfo>,
     pub cached_usage_updated_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub last_sign_in_issue: Option<String>,
     /// Mailbox that receives this account's login codes (password never leaves the backend).
     pub mail_address: Option<String>,
     /// The account's own password is saved (used by automatic re-login).
@@ -658,6 +662,8 @@ impl AccountInfo {
             last_used_at: account.last_used_at,
             cached_usage: account.cached_usage.clone(),
             cached_usage_updated_at: account.cached_usage_updated_at,
+            last_sign_in_issue: account.extra.get(StoredAccount::SIGN_IN_ISSUE_KEY)
+                .and_then(|value| value.as_str()).map(str::to_owned),
             mail_address: account
                 .extra
                 .get("mail_login")
