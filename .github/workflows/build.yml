@@ -100,17 +100,14 @@ jobs:
             echo "::error::$TAG is not on main — merge it through main (tests must pass) before releasing"; exit 1
           fi
 
-      - name: Create draft release
+      - name: Reuse the v0.3.25 draft
         id: create
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          # A leftover draft from a failed run is replaced; a published release is never touched.
-          state=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null || echo none)
-          if [ "$state" = "false" ]; then echo "::error::$TAG is already published; bump the version"; exit 1; fi
-          if [ "$state" = "true" ]; then gh release delete "$TAG" -R "$GITHUB_REPOSITORY" --yes; fi
-          gh api "repos/$GITHUB_REPOSITORY/releases" -f tag_name="$TAG" -f name="$TAG" \
-            -F draft=true -F generate_release_notes=true --jq '"release_id=\(.id)"' >> "$GITHUB_OUTPUT"
+          [ "$TAG" = "v0.3.25" ] || { echo "::error::This recovery workflow only applies to v0.3.25"; exit 1; }
+          release_id=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=30" | jq -er --arg tag "$TAG" '.[] | select(.tag_name == $tag and .draft) | .id')
+          echo "release_id=$release_id" >> "$GITHUB_OUTPUT"
 
   publish:
     needs: draft
@@ -120,14 +117,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - platform: macos-latest
-            target: aarch64-apple-darwin
           - platform: macos-15-intel
-            target: x86_64-apple-darwin
-          - platform: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
-          - platform: windows-latest
-            target: x86_64-pc-windows-msvc
+            target: aarch64-apple-darwin
 
     runs-on: ${{ matrix.platform }}
 
@@ -225,6 +216,8 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.version || github.ref }}
 
       - name: Update from older releases
         shell: pwsh
