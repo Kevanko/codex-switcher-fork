@@ -1,6 +1,6 @@
 [package]
 name = "codex-switcher"
-version = "0.3.24"
+version = "0.3.25"
 description = "Unofficial desktop fork for local Codex account switching and usage tracking"
 authors = ["lampese"]
 edition = "2021"
@@ -46,3 +46,4 @@ url = "2"
 flate2 = "1"
 chacha20poly1305 = "0.10"
 pbkdf2 = "0.12"
+rusqlite = { version = "0.44", features = ["bundled"] }

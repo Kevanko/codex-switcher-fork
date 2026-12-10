@@ -8,6 +8,7 @@ use crate::auth::{
     save_accounts, set_active_account, set_active_claude_account, switch_to_account,
     switch_to_claude_account, touch_account,
 };
+use crate::auth::desktop_state::{keep_local_preferences, owner_scope, LocalDesktopState};
 use crate::commands::process::{
     restart_codex_process, snapshot_restart_target, terminate_codex_processes,
 };
@@ -340,6 +341,8 @@ pub async fn add_claude_account_from_credentials_text(
 }
 
 static SWITCH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static PENDING_CODEX_RESTART: std::sync::Mutex<Option<crate::commands::process::CodexRestartTarget>> =
+    std::sync::Mutex::new(None);
 
 /// Switch to a different account
 #[tauri::command]
@@ -407,48 +410,95 @@ pub async fn switch_account(account_id: String) -> Result<(), String> {
     let _switch = SWITCH_LOCK.lock().await;
     let _refresh = crate::auth::token_refresh::REFRESH_LOCK.lock().await;
     let store = load_accounts().map_err(|e| e.to_string())?;
+    let outgoing_scope = crate::auth::read_current_auth().ok().flatten()
+        .and_then(|auth| auth.tokens)
+        .and_then(|tokens| owner_scope(&tokens.id_token, tokens.account_id.as_deref()));
+    let codex_home = crate::auth::get_codex_home().map_err(|e| e.to_string())?;
+    let desktop_db = codex_home.join(".codex-global-state.sqlite");
+    let capture_chat = || {
+        let scope = outgoing_scope.as_deref()?;
+        match LocalDesktopState::capture(&desktop_db, scope) {
+            Ok(chat) => chat,
+            Err(error) => {
+                crate::applog::log("WARN", &format!("Could not read local Codex state: {error:#}"));
+                None
+            }
+        }
+    };
 
     let (running_pids, restart_target) = snapshot_restart_target().map_err(|e| e.to_string())?;
+    let before_close = capture_chat();
+    if let Some(chat) = &before_close {
+        chat.save_draft_copies(&codex_home)
+            .map_err(|error| format!("Не удалось сохранить копию черновика Codex: {error:#}"))?;
+    }
+    let restart_target = {
+        let mut pending = PENDING_CODEX_RESTART.lock().map_err(|e| e.to_string())?;
+        if restart_target.is_some() {
+            *pending = restart_target;
+        }
+        pending.clone()
+    };
     if !running_pids.is_empty() {
-        terminate_codex_processes(&running_pids).map_err(|e| e.to_string())?;
+        tokio::task::spawn_blocking(move || {
+            terminate_codex_processes(&running_pids)?;
+            let (remaining, _) = snapshot_restart_target()?;
+            if !remaining.is_empty() {
+                anyhow::bail!("Codex started again before the account could be switched (PIDs: {remaining:?})");
+            }
+            Ok(())
+        })
+            .await.map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
     }
 
-    // Only now, with Codex stopped, save the outgoing session: a rotation it did
-    // in its last moments would otherwise be lost and its old token reused later.
-    if let Some(active_codex_id) = store.active_account_id.as_deref() {
-        if active_codex_id != account_id {
-            let _ = crate::auth::storage::sync_codex_tokens_from_file(active_codex_id);
+    let chat = match (before_close, capture_chat()) {
+        (Some(before), Some(after)) => Some(before.with_after_close(after)),
+        (before, after) => after.or(before),
+    };
+    let mut delayed_draft = None;
+    let switched = (|| -> anyhow::Result<()> {
+        if let Some(chat) = &chat {
+            if chat.save_draft_copies(&codex_home)? > 0 {
+                crate::applog::log("INFO", "Saved local Codex draft copies in notes/switcher-drafts");
+            }
         }
-    }
-
-    // Reload store after potential token sync, then write to ~/.codex/auth.json.
-    let store = load_accounts().map_err(|e| e.to_string())?;
-    let account = store
-        .accounts
-        .iter()
-        .find(|a| a.id == account_id)
-        .ok_or_else(|| format!("Account not found: {account_id}"))?;
-    if let Err(err) = switch_to_account(account) {
-        // Codex was already stopped above; don't leave the user without it.
-        if !running_pids.is_empty() {
-            let _ = restart_codex_process(restart_target.as_ref());
+        // Save tokens after Codex exits so its final writes are included.
+        if let Some(active_codex_id) = store.active_account_id.as_deref() {
+            if active_codex_id != account_id {
+                crate::auth::storage::sync_codex_tokens_from_file(active_codex_id)?;
+            }
         }
-        return Err(err.to_string());
-    }
-
-    // auth.json is already the new account: record it, but restart Codex even if this fails.
-    let recorded = set_active_account(&account_id).and_then(|_| touch_account(&account_id).map(|_| ()));
-    if let Err(err) = recorded {
-        if !running_pids.is_empty() {
-            let _ = restart_codex_process(restart_target.as_ref());
+        let store = load_accounts()?;
+        let account = store.accounts.iter().find(|a| a.id == account_id)
+            .ok_or_else(|| anyhow::anyhow!("Account not found: {account_id}"))?;
+        switch_to_account(account)?;
+        if let AuthData::ChatGPT { id_token, account_id: workspace, .. } = &account.auth_data {
+            if let Some(destination) = owner_scope(id_token, workspace.as_deref()) {
+                if let Some(chat) = &chat {
+                    let defer = cfg!(windows) && chat.has_draft()
+                        && !LocalDesktopState::owner_confirmed(&desktop_db, &destination).unwrap_or(false);
+                    match chat.restore(&desktop_db, &destination, !defer) {
+                        Ok(()) if defer => delayed_draft = Some(destination.clone()),
+                        Ok(()) => {}
+                        Err(error) => crate::applog::log("WARN", &format!("Could not restore the last local Codex chat: {error:#}")),
+                    }
+                }
+                if let Some(source) = outgoing_scope.as_deref() {
+                    if let Err(error) = keep_local_preferences(&desktop_db, source, &destination) {
+                        crate::applog::log("WARN", &format!("Could not preserve local Codex preferences: {error:#}"));
+                    }
+                }
+            }
         }
-        let _ = reconcile_active_account_with_current_auth();
-        return Err(err.to_string());
-    }
+        set_active_account(&account_id)?;
+        touch_account(&account_id)?;
+        Ok(())
+    })();
 
     // Restart Antigravity background process if it is running
     // This allows it to pick up the new authorization file seamlessly
-    if let Ok(pids) = find_antigravity_processes() {
+    if let Ok(pids) = find_antigravity_processes().map(|pids| if switched.is_ok() { pids } else { Vec::new() }) {
         for pid in pids {
             #[cfg(unix)]
             {
@@ -466,13 +516,33 @@ pub async fn switch_account(account_id: String) -> Result<(), String> {
         }
     }
 
-    if !running_pids.is_empty() {
-        let _ = restart_codex_process(restart_target.as_ref()).map_err(|e| e.to_string())?;
-    }
-
     let _ = reconcile_active_account_with_current_auth();
-
-    Ok(())
+    let restore_draft = switched.is_ok().then_some(delayed_draft).flatten().zip(chat);
+    let restarted = tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
+        // The Windows desktop can be discovered even if a previous attempt left it closed.
+        if !cfg!(windows) && restart_target.is_none() {
+            return Ok(false);
+        }
+        let started = restart_codex_process(restart_target.as_ref())?;
+        #[cfg(windows)]
+        if let (true, Some((destination, chat))) = (started, restore_draft) {
+            crate::commands::process::restore_windows_codex_draft(
+                &chat, &desktop_db, &destination, restart_target.as_ref(),
+            )?;
+        }
+        #[cfg(not(windows))]
+        let _ = restore_draft;
+        Ok(started)
+    }).await.map_err(|e| e.to_string())?;
+    if matches!(restarted, Ok(true)) {
+        *PENDING_CODEX_RESTART.lock().map_err(|e| e.to_string())? = None;
+    }
+    match (switched, restarted) {
+        (Ok(()), Ok(_)) => Ok(()),
+        (Ok(()), Err(error)) => Err(format!("Аккаунт переключён, но Codex не запустился: {error:#}")),
+        (Err(error), Ok(_)) => Err(error.to_string()),
+        (Err(error), Err(restart)) => Err(format!("{error:#}; Codex restart failed: {restart:#}")),
+    }
 }
 
 /// Remove an account

@@ -3,6 +3,7 @@
 pub mod oauth_server;
 pub mod storage;
 pub(crate) mod credential_storage;
+pub(crate) mod desktop_state;
 pub mod switcher;
 pub mod token_refresh;
 

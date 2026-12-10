@@ -247,39 +247,161 @@ pub fn snapshot_restart_target() -> anyhow::Result<(Vec<u32>, Option<CodexRestar
 }
 
 pub fn terminate_codex_processes(pids: &[u32]) -> anyhow::Result<()> {
+    #[cfg(windows)]
+    {
+        if pids.is_empty() {
+            return Ok(());
+        }
+        return stop_windows_codex(pids);
+    }
+
+    #[cfg(unix)]
     for pid in pids {
-        #[cfg(unix)]
-        {
-            let status = Command::new("kill")
-                .args(["-9", &pid.to_string()])
-                .status()?;
-            if !status.success() {
-                anyhow::bail!("Failed to terminate Codex process {pid}");
-            }
-        }
-
-        #[cfg(windows)]
-        {
-            let status = Command::new("taskkill")
-                .creation_flags(CREATE_NO_WINDOW)
-                // Electron's renderer and utility children otherwise survive
-                // their root and can keep the old account session alive.
-                .args(["/F", "/T", "/PID", &pid.to_string()])
-                .status()?;
-            if !status.success() {
-                anyhow::bail!("Failed to terminate Codex process {pid}");
-            }
+        let status = Command::new("kill").args(["-TERM", &pid.to_string()]).status()?;
+        if !status.success() && find_codex_processes()?.0.contains(pid) {
+            anyhow::bail!("Failed to request shutdown of Codex process {pid}");
         }
     }
-
-    // taskkill/kill return before the process tree has finished tearing down, and
-    // restarting into a dying instance makes the new Codex bail on the
-    // single-instance lock (or read a half-written auth.json).
-    // ponytail: fixed settle delay; poll the pid list instead if it ever proves short.
-    if !pids.is_empty() {
-        std::thread::sleep(std::time::Duration::from_millis(800));
+    #[cfg(unix)]
+    {
+        for attempt in 0..100 {
+            let live = find_codex_processes()?.0;
+            let remaining: Vec<_> = pids.iter().filter(|pid| live.contains(pid)).collect();
+            if remaining.is_empty() {
+                return Ok(());
+            }
+            if attempt == 49 {
+                for pid in remaining {
+                    Command::new("kill").args(["-KILL", &pid.to_string()]).status()?;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        anyhow::bail!("Codex processes did not exit");
     }
+    #[allow(unreachable_code)]
+    Ok(())
+}
 
+#[cfg(windows)]
+fn stop_windows_codex(pids: &[u32]) -> anyhow::Result<()> {
+    let ids = pids.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+    let script = format!("$rootIds = @({ids})\n{WINDOWS_STOP_CODEX}");
+    let output = Command::new("powershell.exe")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .output()
+        .context("could not run Codex shutdown")?;
+    if !output.status.success() {
+        anyhow::bail!("Codex shutdown failed: {}", String::from_utf8_lossy(&output.stderr).trim());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+const WINDOWS_STOP_CODEX: &str = r#"
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$tree = @(Get-CimInstance Win32_Process)
+$ids = [Collections.Generic.HashSet[int]]::new()
+foreach ($id in $rootIds) { [void]$ids.Add($id) }
+do {
+    $count = $ids.Count
+    foreach ($entry in $tree) {
+        if ($ids.Contains([int]$entry.ParentProcessId)) { [void]$ids.Add([int]$entry.ProcessId) }
+    }
+} while ($ids.Count -ne $count)
+$processes = @(Get-Process -Id @($ids) -ErrorAction SilentlyContinue)
+# Hold handles while waiting, so PID reuse cannot turn a completed process into a live one.
+foreach ($process in $processes) {
+    try { $null = $process.Handle }
+    catch { if (!$process.HasExited) { throw } }
+}
+foreach ($process in $processes) {
+    if ($rootIds -contains $process.Id -and !$process.HasExited -and $process.MainWindowHandle) {
+        [void]$process.CloseMainWindow()
+    }
+}
+function Wait-ForExit($milliseconds) {
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        $live = @($processes | Where-Object { !$_.HasExited })
+        if (!$live.Count) { return $true }
+        Start-Sleep -Milliseconds 100
+    } while ($timer.ElapsedMilliseconds -lt $milliseconds)
+    return $false
+}
+# On Windows Codex deliberately keeps its process alive after the last window closes.
+if (Wait-ForExit 1800) { exit 0 }
+foreach ($process in $processes) {
+    if (!$process.HasExited) {
+        try { $process.Kill() }
+        catch { if (!$process.HasExited) { [Console]::Error.WriteLine($_.Exception.Message) } }
+    }
+}
+if (!(Wait-ForExit 5000)) {
+    $remaining = @($processes | Where-Object { !$_.HasExited } | ForEach-Object Id)
+    throw ('Processes still running: ' + ($remaining -join ', '))
+}
+"#;
+
+/// Codex clears shared draft atoms when it confirms a different account.
+/// Wait for that transition to commit, then restore the draft on a same-owner launch.
+#[cfg(windows)]
+pub(crate) fn restore_windows_codex_draft(
+    chat: &crate::auth::desktop_state::LocalDesktopState,
+    db: &std::path::Path,
+    destination: &str,
+    target: Option<&CodexRestartTarget>,
+) -> anyhow::Result<()> {
+    use std::time::{Duration, Instant};
+
+    let try_restore = || -> anyhow::Result<bool> {
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while !crate::auth::desktop_state::LocalDesktopState::owner_confirmed(db, destination)? {
+            if Instant::now() >= deadline {
+                anyhow::bail!("Codex did not confirm the new account in time");
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let roots: Vec<_> = query_windows_codex_processes()?
+            .into_iter()
+            .filter(|p| is_windows_codex_desktop_process(p) && is_windows_codex_root_process(p))
+            .map(|p| p.process_id)
+            .collect();
+        let [desktop_pid] = roots.as_slice() else {
+            anyhow::bail!("Expected exactly one running Codex desktop");
+        };
+        if !chat.needs_draft_replay(db, destination)? {
+            return Ok(false);
+        }
+        crate::applog::log("INFO", "Codex confirmed the new account; restarting to load the saved draft");
+        stop_windows_codex(&[*desktop_pid])?;
+        Ok(true)
+    };
+
+    match try_restore() {
+        Ok(true) => {
+            let replayed = (|| -> anyhow::Result<bool> {
+                if query_windows_codex_processes()?.iter().any(|process| {
+                    is_windows_codex_desktop_process(process) && is_windows_codex_root_process(process)
+                }) {
+                    return Ok(false);
+                }
+                chat.replay_draft(db, destination)
+            })();
+            match replayed {
+                Ok(true) => crate::applog::log("INFO", "Restored local Codex drafts after account confirmation"),
+                Ok(false) => crate::applog::log("INFO", "Skipped draft restore because Codex state changed during close"),
+                Err(error) => crate::applog::log("WARN", &format!("Could not restore the Codex draft: {error:#}")),
+            }
+            if !restart_codex_process(target)? {
+                anyhow::bail!("Codex could not be relaunched after restoring the draft");
+            }
+        }
+        Ok(false) => {}
+        Err(error) => crate::applog::log("WARN", &format!("Draft left in notes/switcher-drafts: {error:#}")),
+    }
     Ok(())
 }
 
@@ -297,57 +419,35 @@ pub fn restart_codex_process(target: Option<&CodexRestartTarget>) -> anyhow::Res
 
     #[cfg(windows)]
     {
-        if let Some(app_id) = target
+        let captured_app_id = target
             .and_then(|target| target.app_user_model_id.as_ref())
-            .filter(|app_id| !app_id.trim().is_empty())
-        {
-            if Command::new("explorer.exe")
-                .arg(format!("shell:AppsFolder\\{app_id}"))
-                .spawn()
-                .is_ok()
-            {
+            .cloned();
+        let app_id = match captured_app_id {
+            Some(id) => Some(id),
+            None => find_windows_codex_app_user_model_id()?,
+        };
+        if let Some(app_id) = app_id {
+            Command::new("explorer.exe").arg(format!("shell:AppsFolder\\{app_id}")).spawn()?;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            while std::time::Instant::now() < deadline {
+                if query_windows_codex_processes()?.iter().any(|process| {
+                    is_windows_codex_desktop_process(process) && is_windows_codex_root_process(process)
+                }) {
+                    return Ok(true);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(350));
+            }
+            anyhow::bail!("Codex desktop did not start after activation");
+        }
+
+        if let Some(executable) = target.and_then(|target| target.executable_path.as_ref()) {
+            let mut child = Command::new(executable).spawn()?;
+            std::thread::sleep(std::time::Duration::from_millis(700));
+            if child.try_wait()?.is_none() {
                 return Ok(true);
             }
+            anyhow::bail!("Codex exited immediately after launch");
         }
-
-        if let Some(executable) = target
-            .and_then(|target| target.executable_path.as_ref())
-            .filter(|path| !path.trim().is_empty())
-        {
-            Command::new("powershell.exe")
-                .creation_flags(CREATE_NO_WINDOW)
-                .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    &format!(
-                        "Start-Process -FilePath '{}'",
-                        executable.replace("'", "''")
-                    ),
-                ])
-                .spawn()?;
-            return Ok(true);
-        }
-
-        if let Some(app_id) = find_windows_codex_app_user_model_id()? {
-            if Command::new("explorer.exe")
-                .arg(format!("shell:AppsFolder\\{app_id}"))
-                .spawn()
-                .is_ok()
-            {
-                return Ok(true);
-            }
-        }
-
-        if Command::new("cmd")
-            .creation_flags(CREATE_NO_WINDOW)
-            .args(["/c", "start", "", "codex"])
-            .spawn()
-            .is_ok()
-        {
-            return Ok(true);
-        }
-
         return Ok(false);
     }
 
@@ -541,7 +641,7 @@ fn get_windows_codex_app_user_model_id(process: &WindowsCodexProcess) -> Option<
 fn find_windows_codex_app_user_model_id() -> anyhow::Result<Option<String>> {
     const POWERSHELL_SCRIPT: &str = r#"
 Get-StartApps |
-  Where-Object { $_.AppID -like 'OpenAI.Codex*' -or $_.AppID -like 'OpenAI.ChatGPT*' } |
+  Where-Object { $_.AppID -like 'OpenAI.Codex*' } |
   Select-Object -First 1 -ExpandProperty AppID
 "#;
 
