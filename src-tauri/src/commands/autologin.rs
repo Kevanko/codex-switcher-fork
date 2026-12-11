@@ -28,13 +28,7 @@ impl Drop for RunGuard {
 
 /// Step log (no secrets) so a failed automatic sign-in can be explained afterwards.
 fn log(msg: &str) {
-    use std::io::Write;
     crate::applog::log("INFO", &format!("[autologin] {msg}"));
-    if let Ok(dir) = crate::auth::get_config_dir() {
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("autologin.log")) {
-            let _ = writeln!(f, "{} {}", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"), msg);
-        }
-    }
 }
 pub(super) const LOGIN_PASSWORD_KEY: &str = "login_password";
 
@@ -170,14 +164,18 @@ pub async fn auto_relogin(app: AppHandle, account_id: String) -> Result<AccountI
         let _ = old.destroy();
     }
     let profile = std::env::temp_dir().join(format!("cs-autologin-{}", uuid::Uuid::new_v4()));
-    let url: tauri::Url = info.auth_url.parse().map_err(|e| format!("{e}"))?;
+    let url: tauri::Url = info.auth_url.parse().map_err(|e| { cancel_ours(); format!("{e}") })?;
     let win = WebviewWindowBuilder::new(&app, WINDOW, WebviewUrl::External(url))
         .title("Codex Switcher - вход")
         .inner_size(520.0, 720.0)
         .visible(false)
         .data_directory(profile.clone())
         .build()
-        .map_err(|e| format!("Не открылось окно входа: {e}"))?;
+        .map_err(|e| {
+            cancel_ours();
+            let _ = std::fs::remove_dir(&profile);
+            format!("Не открылось окно входа: {e}")
+        })?;
 
     let mut seen_path = String::new();
     let mut seen_since = Instant::now();
@@ -219,7 +217,7 @@ pub async fn auto_relogin(app: AppHandle, account_id: String) -> Result<AccountI
             continue;
         }
         if u.fragment() == Some("cs-deactivated") {
-            crate::api::usage::mark_deactivated(&account_id);
+            crate::api::usage::mark_deactivated(&account).await;
             log("account is deleted/deactivated according to OpenAI - stopping");
             fatal = Some("DEACTIVATED: OpenAI удалила или деактивировала этот аккаунт - войти нельзя".to_string());
             break;
@@ -312,20 +310,21 @@ pub async fn auto_relogin(app: AppHandle, account_id: String) -> Result<AccountI
             }
             p if p.contains("mfa") && !p.contains("push") && totp_tries < 3 && totp_secret.is_some() => {
                 // Two-step page with a saved setup key: send the current code, once per 30-second window.
-                let window = chrono::Utc::now().timestamp() / 30;
-                if acted.insert(format!("totp:{window}")) {
-                    totp_tries += 1;
-                    match crate::totp::current(totp_secret.as_deref().unwrap_or_default()) {
-                        Ok((code, _)) => {
-                            log(&format!("two-step code sent (try {totp_tries})"));
-                            let _ = win.eval(&fill_and_click(
-                                Some("input[name=code], input[autocomplete=one-time-code]"),
-                                &code,
-                                "button[type=submit], button[name=intent][value=validate]",
-                            ));
-                        }
-                        Err(error) => log(&format!("two-step key unusable: {error:#}")),
+                match crate::totp::current(totp_secret.as_deref().unwrap_or_default()) {
+                    Ok((code, _)) if acted.insert(format!("totp:{code}")) => {
+                        totp_tries += 1;
+                        log(&format!("two-step code sent (try {totp_tries})"));
+                        let _ = win.eval(&fill_and_click(
+                            Some("input[name=code], input[autocomplete=one-time-code]"),
+                            &code,
+                            "button[type=submit], button[name=intent][value=validate]",
+                        ));
                     }
+                    Ok(_) => {}
+                    Err(error) if acted.insert("totp:error".into()) => {
+                        log(&format!("two-step key unusable: {error:#}"));
+                    }
+                    Err(_) => {}
                 }
             }
             other => {

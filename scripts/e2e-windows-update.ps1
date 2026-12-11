@@ -17,6 +17,7 @@ param(
   [Parameter(Mandatory)] [string] $NewMsi,
   [Parameter(Mandatory)] [string] $NewVersion,
   [string[]] $OldTags = @(),
+  [string] $OldAssetsDir,
   [string] $Repo = "Kevanko/codex-switcher-fork"
 )
 $ErrorActionPreference = "Stop"
@@ -49,36 +50,39 @@ function Remove-All {
 function Seed-Store {
   New-Item -ItemType Directory -Force $storeDir | Out-Null
   # Every kind of data any version has stored, plus one field from "the future".
-  @'
+  $fixture = @'
 {"version":1,"accounts":[{"id":"e2e-1","name":"E2E Codex","email":"e2e@example.com","plan_type":"plus","provider":"codex","auth_mode":"api_key","auth_data":{"type":"api_key","key":"sk-e2e"},"created_at":"2025-01-01T00:00:00Z","future_account_field":42,"mail_login":{"address":"mail-e2e@example.com","password":"fixture-mail"},"login_password":"fixture-login","totp_secret":"GEZDGNBV"}],
- "active_account_id":null,"active_claude_account_id":null,"masked_account_ids":[],
+ "active_account_id":null,"active_claude_account_id":null,"masked_account_ids":["e2e-1"],
  "claude_token_accounts":[{"id":"t1","name":"cli","token":"sk-ant-oat01-e2e","created_at":"2026-01-01T00:00:00Z","expires_at":"2027-01-01T00:00:00Z","plan_label":null}],
  "active_claude_token_id":null,
  "gateway_accounts":[{"id":"g1","name":"glm","base_url":"https://api.z.ai/api/anthropic","key":"k-e2e","model":null,"created_at":"2026-01-01T00:00:00Z"}],
  "active_gateway_id":null,"zcode_accounts":[],"active_zcode_account_id":null,
  "e2e_future_store_field":{"keep":"me"}}
-'@ | Set-Content -Encoding utf8NoBOM (Join-Path $storeDir "accounts.json")
+'@
+  [IO.File]::WriteAllText((Join-Path $storeDir 'accounts.json'), $fixture, [Text.UTF8Encoding]::new($false))
 }
 
 function Check-Store($label) {
-  $s = Get-Content -Raw (Join-Path $storeDir "accounts.json") | ConvertFrom-Json
-  $account = $s.accounts | Where-Object id -eq "e2e-1"
-  $details = $null
-  if ($account.protected_signin_dpapi) {
-    Add-Type -AssemblyName System.Security.Cryptography.ProtectedData
-    $sealed = [Convert]::FromBase64String($account.protected_signin_dpapi)
-    $clear = [Security.Cryptography.ProtectedData]::Unprotect($sealed, $null, [Security.Cryptography.DataProtectionScope]::CurrentUser)
-    $details = [Text.Encoding]::UTF8.GetString($clear) | ConvertFrom-Json
+  $raw = Get-Content -Raw (Join-Path $storeDir "accounts.json")
+  $envelope = $raw | ConvertFrom-Json
+  if (!$envelope.protected_store_dpapi_v1 -or $raw -match 'fixture-mail|fixture-login|GEZDGNBV|sk-ant-oat01-e2e|k-e2e') {
+    Fail "${label}: accounts.json contains unencrypted credentials"
   }
+  Add-Type -AssemblyName System.Security.Cryptography.ProtectedData
+  $sealed = [Convert]::FromBase64String($envelope.protected_store_dpapi_v1)
+  $clear = [Security.Cryptography.ProtectedData]::Unprotect($sealed, $null, [Security.Cryptography.DataProtectionScope]::CurrentUser)
+  $s = [Text.Encoding]::UTF8.GetString($clear) | ConvertFrom-Json
+  $account = $s.accounts | Where-Object id -eq "e2e-1"
+  $details = $account
   foreach ($check in @(
       @{ ok = $account; what = "the Codex account" },
-      @{ ok = ($details -and -not $account.mail_login -and -not $account.login_password -and -not $account.totp_secret); what = "local credential encryption" },
+      @{ ok = ($account.auth_data.key -eq "sk-e2e" -and $s.masked_account_ids -contains "e2e-1"); what = "the API key and email masking" },
       @{ ok = ($details.mail_login.address -eq "mail-e2e@example.com" -and $details.mail_login.password -eq "fixture-mail"); what = "the mailbox binding" },
       @{ ok = ($details.login_password -eq "fixture-login"); what = "the saved sign-in password" },
       @{ ok = ($details.totp_secret -eq "GEZDGNBV"); what = "the saved 2FA key" },
       @{ ok = ($account.future_account_field -eq 42 -and $s.e2e_future_store_field.keep -eq "me"); what = "unknown store fields" },
-      @{ ok = ($s.claude_token_accounts | Where-Object id -eq "t1"); what = "the Claude CLI token" },
-      @{ ok = ($s.gateway_accounts | Where-Object id -eq "g1"); what = "the gateway key" })) {
+      @{ ok = ($s.claude_token_accounts | Where-Object { $_.id -eq "t1" -and $_.token -eq "sk-ant-oat01-e2e" }); what = "the Claude CLI token" },
+      @{ ok = ($s.gateway_accounts | Where-Object { $_.id -eq "g1" -and $_.key -eq "k-e2e" }); what = "the gateway key" })) {
     if (-not $check.ok) { Fail "${label}: update lost $($check.what) from accounts.json" }
   }
 }
@@ -151,12 +155,36 @@ function Assert-Running($label, $dir) {
 }
 
 function Get-Asset($tag, $pattern) {
+  if ($OldAssetsDir) {
+    $asset = Get-ChildItem -LiteralPath (Join-Path $OldAssetsDir $tag) -Filter $pattern -File | Select-Object -First 1
+    if (!$asset) { throw "local fixture $tag has no asset matching $pattern" }
+    return $asset.FullName
+  }
   $dest = Join-Path $work $tag
   New-Item -ItemType Directory -Force $dest | Out-Null
   gh release download $tag -R $Repo -p $pattern -D $dest --clobber | Out-Null
   $f = Get-ChildItem $dest -Filter $pattern | Select-Object -First 1
   if (-not $f) { throw "release $tag has no asset matching $pattern" }
   return $f.FullName
+}
+
+function Initialize-OldStore($tag, $exe) {
+  $expected = $tag -replace '^v', ''
+  if ((Exe-Version $exe) -ne $expected) { throw "expected source version $expected" }
+  if ([version]$expected -lt [version]'0.3.22') { return }
+  Start-Process -FilePath $exe | Out-Null
+  $path = Join-Path $storeDir 'accounts.json'
+  $deadline = [DateTime]::UtcNow.AddSeconds(40)
+  do {
+    $store = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+    if (($store.accounts | Where-Object id -eq 'e2e-1').protected_signin_dpapi) {
+      Stop-App
+      Ok "$tag prepared its original DPAPI store"
+      return
+    }
+    Start-Sleep -Milliseconds 500
+  } while ([DateTime]::UtcNow -lt $deadline)
+  throw "$tag did not initialize its original DPAPI store"
 }
 
 if ($OldTags.Count -eq 0) {
@@ -183,6 +211,7 @@ foreach ($tag in $OldTags) {
     if ($c -ne 0) { throw "$tag setup.exe exited with $c" }
     $old = Exe-Version (Join-Path $nsisDir $exeName)
     Write-Host "installed $tag as $old"
+    Initialize-OldStore $tag (Join-Path $nsisDir $exeName)
     # tauri-plugin-updater, passive NSIS: /P /R /UPDATE /ARGS
     Run-Installer $NewSetup @("/P", "/R", "/UPDATE", "/ARGS") $label | Out-Null
     $exe = Join-Path $nsisDir $exeName
@@ -202,6 +231,7 @@ foreach ($tag in $OldTags) {
     Run-Msi @("/i", (Get-Asset $tag '*.msi'), "/quiet", "/norestart") "$tag msi install"
     $oldExe = Find-MsiExe "$tag msi install"
     Write-Host "installed $tag (msi) as $(Exe-Version $oldExe) at $oldExe"
+    Initialize-OldStore $tag $oldExe
     # tauri-plugin-updater, passive MSI: /i <msi> /passive /promptrestart AUTOLAUNCHAPP=True LAUNCHAPPARGS=""
     Run-Msi @("/i", $NewMsi, "/passive", "/promptrestart", "AUTOLAUNCHAPP=True", 'LAUNCHAPPARGS=""') $label
     $exe = Find-MsiExe $label

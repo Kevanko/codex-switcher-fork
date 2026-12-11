@@ -56,6 +56,12 @@ pnpm tauri build    # installers → src-tauri/target/release/bundle/
 
 Release: `pnpm release:patch -- --push` — bumps the version everywhere and pushes a tag; GitHub Actions builds the rest.
 
+## Web access and backups
+
+- `pnpm lan` serves HTTP on loopback only. To access it remotely, put an HTTPS reverse proxy in front of the loopback listener and set `CODEX_WEB_TOKEN` to a random token of at least 32 characters. Pass it as an `Authorization: Bearer` header for API clients or as a `#token=…` fragment for the browser UI. The browser removes the fragment after saving the token for the tab. Authenticated proxy mode disables commands that read or accept account credentials and mailbox codes.
+- Portable encrypted backups require a user-selected password. To open older browser backups created with the former preset password, supply that password explicitly. Import the old backup and export it again with a new password.
+- The local account store and Switcher-managed snapshots are encrypted. Windows uses current-user DPAPI. macOS stores the encryption key in Keychain, and Linux uses the desktop session's Secret Service, such as GNOME Keyring or KWallet with Secret Service enabled. Keep the system credential store available and unlocked, including when starting `pnpm lan`. Export a password-protected portable backup before moving to another user profile or machine. Older Switcher versions cannot open the encrypted local store.
+
 ## Disclaimer
 
 Unofficial project, not affiliated with OpenAI, Anthropic or Z.ai. Use only with accounts you own; it does not add quota and is not meant for account sharing.

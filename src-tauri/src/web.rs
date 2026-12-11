@@ -1,10 +1,11 @@
 use std::fs;
+use std::io::Read;
 use std::net::TcpListener;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::Context;
 use base64::{
-    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+    engine::general_purpose::STANDARD,
     Engine as _,
 };
 use hmac::{digest::CtOutput, Hmac, Mac};
@@ -76,6 +77,7 @@ struct UploadClaudeCredentialsArgs {
 struct UploadEncryptedArgs {
     #[serde(alias = "contents_base64")]
     contents_base64: String,
+    passphrase: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -94,38 +96,27 @@ pub fn run_lan_server(host: &str, port: u16) -> anyhow::Result<()> {
     let address = listener
         .local_addr()
         .context("Failed to read web server address")?;
-    let token = if !address.ip().is_loopback() {
-        Some(match std::env::var("CODEX_WEB_TOKEN") {
-            Ok(token) if !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_graphic()) => {
-                (token, false)
-            }
-            Ok(_) => anyhow::bail!(
-                "CODEX_WEB_TOKEN must contain nonempty printable ASCII without spaces"
-            ),
-            Err(std::env::VarError::NotPresent) => {
-                (URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>()), true)
-            }
-            Err(error) => return Err(error).context("Invalid CODEX_WEB_TOKEN"),
-        })
-    } else {
-        None
+    anyhow::ensure!(address.ip().is_loopback(),
+        "The HTTP server must bind to loopback. For remote access, configure an HTTPS reverse proxy and CODEX_WEB_TOKEN.");
+    let token = match std::env::var("CODEX_WEB_TOKEN") {
+        Ok(token) if token.len() >= 32 && token.bytes().all(|byte| byte.is_ascii_graphic()) => {
+            Some(token_tag(&token))
+        }
+        Ok(_) => anyhow::bail!("CODEX_WEB_TOKEN must contain at least 32 printable ASCII characters without spaces"),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(error) => return Err(error).context("Invalid CODEX_WEB_TOKEN"),
     };
     let server = Server::from_listener(listener, None)
         .map_err(|err| anyhow::anyhow!("Failed to start HTTP server on {address}: {err}"))?;
     let runtime = Runtime::new().context("Failed to start async runtime")?;
+    crate::auth::storage::migrate_local_sign_in_fields().context("Could not protect the local account store")?;
+    crate::backups::snapshot_on_startup().context("Could not protect local account backups")?;
     let dist_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join("dist");
 
     println!("Codex Switcher web server listening on http://{address}");
     println!("Serving static files from {}", dist_dir.display());
-    let token = token.map(|(token, generated)| {
-        if generated {
-            println!("Codex Switcher web access token: {token}");
-        }
-        token_tag(&token)
-    });
-
     for request in server.incoming_requests() {
         if let Err(error) = handle_request(request, &runtime, &dist_dir, token.as_ref()) {
             eprintln!("[web] request failed: {error:#}");
@@ -145,14 +136,12 @@ fn token_tag(token: &str) -> TokenTag {
     mac.finalize()
 }
 
-fn authorized(expected: &TokenTag, authorization: Option<&str>, query: &str) -> bool {
+fn authorized(expected: &TokenTag, authorization: Option<&str>) -> bool {
     let bearer = authorization
         .and_then(|value| value.split_once(' '))
         .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("Bearer"))
         .map(|(_, token)| token);
     bearer.is_some_and(|token| token_tag(token) == *expected)
-        || url::form_urlencoded::parse(query.as_bytes())
-            .any(|(name, token)| name == "token" && token_tag(&token) == *expected)
 }
 
 fn loopback_request_allowed(host: Option<&str>, origin: Option<&str>) -> bool {
@@ -178,10 +167,7 @@ fn network_command_allowed(command: &str) -> bool {
         command,
         "list_accounts"
             | "list_zcode_accounts"
-            | "capture_zcode_account"
             | "get_active_account_info"
-            | "add_account_from_auth_json_text"
-            | "add_claude_account_from_credentials_text"
             | "get_usage"
             | "refresh_account_metadata"
             | "refresh_all_accounts_usage"
@@ -195,10 +181,6 @@ fn network_command_allowed(command: &str) -> bool {
             | "complete_reauth_login"
             | "cancel_login"
             | "remove_account_and_session"
-            | "check_mail_login"
-            | "import_account_json"
-            | "import_accounts_slim_text"
-            | "import_accounts_full_encrypted_bytes"
             | "get_masked_account_ids"
             | "set_masked_account_ids"
             | "check_codex_processes"
@@ -213,7 +195,7 @@ fn handle_request(
 ) -> anyhow::Result<()> {
     let method = request.method().clone();
     let url = request.url().to_string();
-    let (path, query) = url.split_once('?').unwrap_or((&url, ""));
+    let path = url.split('?').next().unwrap_or(&url);
     let request_header = |name| {
         request
             .headers()
@@ -222,7 +204,7 @@ fn handle_request(
             .map(|header| header.value.as_str())
     };
     if let Some(expected) = token {
-        if !authorized(expected, request_header("Authorization"), query) {
+        if path.starts_with("/api/") && !authorized(expected, request_header("Authorization")) {
             return respond_json(
                 request,
                 StatusCode(401),
@@ -250,7 +232,16 @@ fn handle_request(
                 &json!({ "error": "Command unavailable in network mode" }),
             );
         }
-        let payload = parse_request_json(&mut request)?;
+        let mut body = Vec::new();
+        const MAX_REQUEST_BYTES: u64 = 16 * 1024 * 1024;
+        request.as_reader().take(MAX_REQUEST_BYTES + 1).read_to_end(&mut body)?;
+        if body.len() as u64 > MAX_REQUEST_BYTES {
+            return respond_json(request, StatusCode(413), &json!({ "error": "Request body too large" }));
+        }
+        let payload = match parse_request_json(&body) {
+            Ok(payload) => payload,
+            Err(error) => return respond_json(request, StatusCode(400), &json!({ "error": error.to_string() })),
+        };
         let result = runtime.block_on(invoke_web_command(command, payload));
         match result {
             Ok(value) => respond_json(request, StatusCode(200), &value)?,
@@ -311,7 +302,10 @@ async fn invoke_web_command(command: &str, payload: Value) -> Result<Value, Stri
             let args: AccountIdArgs = parse_args(payload)?;
             to_json(refresh_account_metadata(args.account_id).await?)
         }
-        "refresh_all_accounts_usage" => to_json(refresh_all_accounts_usage().await?),
+        "refresh_all_accounts_usage" => {
+            let ids = payload.get("accountIds").cloned().map(parse_args).transpose()?;
+            to_json(refresh_all_accounts_usage(ids).await?)
+        }
         "warmup_account" => {
             let args: AccountIdArgs = parse_args(payload)?;
             to_json(warmup_account(args.account_id).await?)
@@ -383,7 +377,9 @@ async fn invoke_web_command(command: &str, payload: Value) -> Result<Value, Stri
             to_json(import_accounts_slim_text(args.payload).await?)
         }
         "export_accounts_full_encrypted_bytes" => {
-            let encoded = STANDARD.encode(export_accounts_full_encrypted_bytes().await?);
+            let passphrase = payload.get("passphrase").and_then(Value::as_str)
+                .ok_or("Passphrase required")?.to_owned();
+            let encoded = STANDARD.encode(export_accounts_full_encrypted_bytes(passphrase).await?);
             to_json(encoded)
         }
         "import_accounts_full_encrypted_bytes" => {
@@ -391,7 +387,7 @@ async fn invoke_web_command(command: &str, payload: Value) -> Result<Value, Stri
             let bytes = STANDARD
                 .decode(args.contents_base64)
                 .map_err(|error| format!("Failed to decode uploaded backup: {error}"))?;
-            to_json(import_accounts_full_encrypted_bytes(bytes).await?)
+            to_json(import_accounts_full_encrypted_bytes(bytes, args.passphrase).await?)
         }
         "get_masked_account_ids" => to_json(get_masked_account_ids().await?),
         "set_masked_account_ids" => {
@@ -403,18 +399,11 @@ async fn invoke_web_command(command: &str, payload: Value) -> Result<Value, Stri
     }
 }
 
-fn parse_request_json(request: &mut Request) -> anyhow::Result<Value> {
-    let mut body = String::new();
-    request
-        .as_reader()
-        .read_to_string(&mut body)
-        .context("Failed to read request body")?;
-
-    if body.trim().is_empty() {
+fn parse_request_json(body: &[u8]) -> anyhow::Result<Value> {
+    if body.iter().all(u8::is_ascii_whitespace) {
         return Ok(json!({}));
     }
-
-    serde_json::from_str(&body).context("Failed to parse request JSON")
+    serde_json::from_slice(body).context("Failed to parse request JSON")
 }
 
 fn parse_args<T>(value: Value) -> Result<T, String>
@@ -475,6 +464,8 @@ fn serve_file(request: Request, path: PathBuf) -> anyhow::Result<()> {
     let mime = mime_type_for_path(&path);
     let response = Response::from_data(data)
         .with_header(header("Content-Type", mime)?)
+        .with_header(header("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")?)
+        .with_header(header("X-Content-Type-Options", "nosniff")?)
         .with_header(header("Referrer-Policy", "no-referrer")?)
         .with_header(header("Cache-Control", "no-cache")?);
     request.respond(response)?;
@@ -535,27 +526,67 @@ fn mime_type_for_path(path: &Path) -> &'static str {
 mod tests {
     use super::{authorized, loopback_request_allowed, network_command_allowed, token_tag};
 
+    // Exercises the production HTTP handler with an isolated page and health endpoint.
     #[test]
-    fn accepts_only_the_matching_bearer_or_query_token() {
+    fn authenticated_http_health_and_browser_security_headers() -> anyhow::Result<()> {
+        use anyhow::Context;
+        use std::{io::{Read, Write}, net::{TcpListener, TcpStream}, time::Duration};
+
+        let directory = tempfile::tempdir()?;
+        std::fs::write(directory.path().join("index.html"), "Fixture page")?;
+        let socket = TcpListener::bind("127.0.0.1:0")?;
+        let address = socket.local_addr()?;
+        let server = super::Server::from_listener(socket, None)
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        let runtime = super::Runtime::new()?;
+        let token = token_tag("fixture-session-authorization-12345");
+        let timeout = Duration::from_secs(5);
+
+        std::thread::scope(|scope| -> anyhow::Result<()> {
+            let worker = scope.spawn(|| -> anyhow::Result<()> {
+                for _ in 0..3 {
+                    let request = server.recv_timeout(timeout)?.context("Missing HTTP fixture request")?;
+                    super::handle_request(request, &runtime, directory.path(), Some(&token))?;
+                }
+                Ok(())
+            });
+            let get = |path: &str, headers: &str| -> anyhow::Result<String> {
+                let mut stream = TcpStream::connect_timeout(&address, timeout)?;
+                stream.set_read_timeout(Some(timeout))?;
+                write!(stream, "GET {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n{headers}\r\n")?;
+                let mut response = String::new();
+                stream.read_to_string(&mut response)?;
+                Ok(response)
+            };
+            let page = get("/", "")?;
+            let refused = get("/api/health", "")?;
+            let health = get("/api/health", "Authorization: Bearer fixture-session-authorization-12345\r\n")?;
+            worker.join().expect("HTTP fixture worker panicked")?;
+
+            assert!(page.starts_with("HTTP/1.1 200 "));
+            assert!(page.to_ascii_lowercase().contains("content-security-policy:"));
+            assert!(page.contains("frame-ancestors 'none'"));
+            assert!(refused.starts_with("HTTP/1.1 401 "));
+            assert!(health.starts_with("HTTP/1.1 200 "));
+            assert!(health.ends_with(r#"{"ok":true}"#));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn accepts_only_the_matching_bearer_token() {
         let expected = token_tag("test+token");
-        assert!(authorized(&expected, Some("Bearer test+token"), ""));
-        assert!(authorized(&expected, None, "other=1&token=test%2Btoken"));
-        assert!(!authorized(&expected, None, ""));
-        assert!(!authorized(
-            &expected,
-            Some("Bearer test+wrong"),
-            "token=test"
-        ));
-        assert!(!authorized(
-            &expected,
-            Some("Basic test+token"),
-            "other=test%2Btoken"
-        ));
+        assert!(authorized(&expected, Some("Bearer test+token")));
+        assert!(!authorized(&expected, None));
+        assert!(!authorized(&expected, Some("Bearer test+wrong")));
+        assert!(!authorized(&expected, Some("Basic test+token")));
     }
 
     #[test]
     fn network_mode_blocks_secret_commands() {
         for command in [
+            "check_mail_login",
+            "import_account_json",
             "export_account_json",
             "export_accounts_slim_text",
             "export_accounts_full_encrypted_bytes",

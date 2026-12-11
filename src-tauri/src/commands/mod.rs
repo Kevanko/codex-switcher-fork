@@ -11,6 +11,12 @@ pub mod tray;
 pub mod usage;
 pub mod zcode;
 
+pub(crate) async fn run_blocking<T: Send + 'static>(
+    operation: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(operation).await.map_err(|error| error.to_string())?
+}
+
 pub use account::*;
 pub use autologin::*;
 pub use claude_token::*;

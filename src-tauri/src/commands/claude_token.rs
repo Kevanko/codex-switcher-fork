@@ -26,6 +26,14 @@ fn active_token_file() -> Result<PathBuf> {
     Ok(get_config_dir()?.join("claude-active-token"))
 }
 
+pub(super) fn clear_token_mirror() -> Result<()> {
+    match fs::remove_file(active_token_file()?) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Inject (or clear) the active token into the OS environment for new sessions.
 fn apply_claude_token_env(token: Option<&str>) -> Result<()> {
     let path = active_token_file()?;
@@ -34,16 +42,11 @@ fn apply_claude_token_env(token: Option<&str>) -> Result<()> {
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent).ok();
             }
-            fs::write(&path, t)
+            crate::auth::storage::replace_private_file(&path, t.as_bytes())
                 .with_context(|| format!("Failed to write active token file: {}", path.display()))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-            }
         }
         None => {
-            let _ = fs::remove_file(&path);
+            clear_token_mirror()?;
         }
     }
 
@@ -224,7 +227,7 @@ pub async fn rename_claude_token_account(id: String, name: String) -> Result<(),
 
 #[tauri::command]
 pub async fn delete_claude_token_account(id: String) -> Result<(), String> {
-    let was_active = with_store(|store| {
+    super::run_blocking(move || with_store(|store| {
         let before = store.claude_token_accounts.len();
         store.claude_token_accounts.retain(|a| a.id != id);
         if store.claude_token_accounts.len() == before {
@@ -232,21 +235,17 @@ pub async fn delete_claude_token_account(id: String) -> Result<(), String> {
         }
         let was_active = store.active_claude_token_id.as_deref() == Some(id.as_str());
         if was_active {
+            apply_claude_token_env(None)?;
             store.active_claude_token_id = None;
         }
-        Ok((was_active, true))
-    })
-    .map_err(|e| e.to_string())?;
-    if was_active {
-        apply_claude_token_env(None).map_err(|e| e.to_string())?;
-    }
-    Ok(())
+        Ok(((), true))
+    }).map_err(|e| e.to_string())).await
 }
 
 /// Make a token account the active one (injects its token into the environment).
 #[tauri::command]
 pub async fn activate_claude_token_account(id: String) -> Result<(), String> {
-    let (token, had_gateway) = with_store(|store| {
+    super::run_blocking(move || with_store(|store| {
         let token = store
             .claude_token_accounts
             .iter()
@@ -254,23 +253,25 @@ pub async fn activate_claude_token_account(id: String) -> Result<(), String> {
             .with_context(|| format!("Token account not found: {id}"))?
             .token
             .clone();
-        let had_gateway = store.active_gateway_id.take().is_some();
+        apply_claude_token_env(Some(&token))?;
+        super::gateway::clear_gateway_env()?;
+        store.active_gateway_id = None;
         store.active_claude_token_id = Some(id);
-        Ok(((token, had_gateway), true))
-    })
-    .map_err(|e| e.to_string())?;
-    if had_gateway {
-        let _ = crate::commands::gateway::clear_gateway_env();
-    }
-    apply_claude_token_env(Some(&token)).map_err(|e| e.to_string())
+        Ok(((), true))
+    }).map_err(|e| e.to_string())).await
 }
 
 /// Clear the active token account (removes the injected env var).
 #[tauri::command]
 pub async fn deactivate_claude_token() -> Result<(), String> {
-    with_store(|store| Ok(((), store.active_claude_token_id.take().is_some())))
-        .map_err(|e| e.to_string())?;
-    apply_claude_token_env(None).map_err(|e| e.to_string())
+    super::run_blocking(|| with_store(|store| {
+        if store.active_claude_token_id.is_none() {
+            return Ok(((), false));
+        }
+        apply_claude_token_env(None)?;
+        store.active_claude_token_id = None;
+        Ok(((), true))
+    }).map_err(|e| e.to_string())).await
 }
 
 /// Return the full token secret for a "copy" / export-line action in the UI.

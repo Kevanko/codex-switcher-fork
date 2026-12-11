@@ -188,9 +188,22 @@ impl LocalDesktopState {
     }
 
     pub(crate) fn owner_confirmed(path: &Path, destination: &str) -> Result<bool> {
-        let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        db.busy_timeout(Duration::from_secs(2))?;
-        owner_matches(&db, destination)
+        if !path.is_file() {
+            return Ok(false);
+        }
+        let state = (|| {
+            let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            db.busy_timeout(Duration::from_millis(100))?;
+            owner_matches(&db, destination)
+        })();
+        match state {
+            Err(error) if error.downcast_ref::<rusqlite::Error>().is_some_and(|error|
+                matches!(error, rusqlite::Error::SqliteFailure(code, _) if matches!(code.code,
+                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                    | rusqlite::ErrorCode::CannotOpen))) => Ok(false),
+            Err(error) if error.to_string().contains("no such table: settings") => Ok(false),
+            result => result,
+        }
     }
 
     pub(crate) fn needs_draft_replay(&self, path: &Path, destination: &str) -> Result<bool> {

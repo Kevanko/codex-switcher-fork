@@ -120,7 +120,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - platform: macos-latest
+          # Intel runner can cross-build arm64. The native runner never assigned
+          # the arm64 jobs for the preceding releases.
+          - platform: macos-15-intel
             target: aarch64-apple-darwin
           - platform: macos-15-intel
             target: x86_64-apple-darwin
@@ -225,6 +227,8 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.version || github.ref }}
 
       - name: Update from older releases
         shell: pwsh

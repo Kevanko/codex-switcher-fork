@@ -63,13 +63,15 @@ function applyUsageResult(account: AccountWithUsage, usage: UsageInfo): AccountW
   const nextIssue = codexOAuth ? getSignInIssue(usage) : null;
   const fresh = !usage.error && !usage.from_cache && !usage.rate_limited;
   if (previousIssue && !fresh && (!nextIssue || nextIssue === "stale") && usage.error_kind !== "deactivated") {
-    return { ...account, usageWarning: false, usageLoading: false };
+    return { ...account, usageWarning: Boolean(usage.rate_limited), usageLoading: false };
   }
   if (usage.rate_limited && account.usage && !account.usage.error) {
     return { ...account, usageWarning: true, usageLoading: false };
   }
   return {
     ...account,
+    deactivated: account.deactivated || usage.error_kind === "deactivated",
+    last_sign_in_issue: fresh ? null : nextIssue ?? account.last_sign_in_issue,
     cached_usage: fresh ? usage : account.cached_usage,
     cached_usage_updated_at: fresh ? new Date().toISOString() : account.cached_usage_updated_at,
     usage,
@@ -109,6 +111,11 @@ export interface RefreshSummary {
   rateLimited: number;
 }
 
+type UsageAttempt = {
+  generation: number;
+  result: () => Promise<UsageInfo | undefined>;
+};
+
 function isNetworkError(msg: string): boolean {
   if (!navigator.onLine) return true;
   const m = msg.toLowerCase();
@@ -140,13 +147,12 @@ export function useAccounts() {
   const [error, setError] = useState<string | null>(null);
   const [networkOffline, setNetworkOffline] = useState(false);
   const accountsRef = useRef<AccountWithUsage[]>([]);
-  // Low concurrency spreads requests out instead of firing them as one burst.
-  const maxConcurrentUsageRequests = 3;
   // Per-account pacing state for the automatic poll.
   const usageAttemptAtRef = useRef<Record<string, number>>({});
   // Bumped when an account gets a new session (re-login): answers to requests
   // started with the old session are dropped instead of overwriting fresh data.
   const sessionGenRef = useRef<Record<string, number>>({});
+  const usageInFlight = useRef(new Map<string, UsageAttempt>());
   const usageBlockedUntilRef = useRef<Record<string, number>>({});
   // Debounce for OS "online" events, which fire on every adapter change on Windows.
   const lastOnlineRefreshRef = useRef<number>(0);
@@ -173,27 +179,6 @@ export function useAccounts() {
     []
   );
 
-  const runWithConcurrency = useCallback(
-    async <T,>(
-      items: T[],
-      worker: (item: T) => Promise<void>,
-      concurrency: number
-    ) => {
-      if (items.length === 0) return;
-      const limit = Math.min(Math.max(concurrency, 1), items.length);
-      let index = 0;
-      const runners = Array.from({ length: limit }, async () => {
-        while (true) {
-          const current = index++;
-          if (current >= items.length) return;
-          await worker(items[current]);
-        }
-      });
-      await Promise.allSettled(runners);
-    },
-    []
-  );
-
   const loadAccounts = useCallback(async (preserveUsage = false, renewedAccountId?: string) => {
     try {
       setLoading(true);
@@ -204,7 +189,7 @@ export function useAccounts() {
         // Preserve existing usage data when just updating account info
         setAccounts((prev) => {
           const usageMap = new Map(
-            prev.map((a) => [a.id, { usage: a.usage, usageLoading: a.usageLoading }])
+            prev.map((a) => [a.id, { usage: a.usage, usageLoading: a.usageLoading, usageWarning: a.usageWarning }])
           );
           return accountList.map((a) => {
             const hydrated = hydrateAccountUsage(a);
@@ -213,6 +198,7 @@ export function useAccounts() {
               ...hydrated,
               usage: preserved?.usage ?? hydrated.usage,
               usageLoading: preserved?.usageLoading ?? hydrated.usageLoading,
+              usageWarning: preserved?.usageWarning ?? hydrated.usageWarning,
             };
           });
         });
@@ -231,7 +217,7 @@ export function useAccounts() {
   const refreshUsage = useCallback(
     async (
       accountList?: AccountInfo[] | AccountWithUsage[],
-      options?: { refreshMetadata?: boolean; auto?: boolean }
+      options?: { auto?: boolean }
     ): Promise<RefreshSummary> => {
       const summary: RefreshSummary = { total: 0, ok: 0, failed: 0, cached: 0, rateLimited: 0 };
       try {
@@ -254,7 +240,7 @@ export function useAccounts() {
           // Automatic poll: skip accounts refreshed recently or cooling down after a 429.
           const now = Date.now();
           list = list.filter((account) => {
-            if (now < (usageBlockedUntilRef.current[account.id] ?? 0)) return false;
+            if (account.last_sign_in_issue || account.deactivated || now < (usageBlockedUntilRef.current[account.id] ?? 0)) return false;
             const lastAttempt = usageAttemptAtRef.current[account.id] ?? 0;
             const base = account.is_active
               ? ACTIVE_USAGE_REFRESH_MS
@@ -271,92 +257,72 @@ export function useAccounts() {
           );
         }
 
+        list = list.filter(({ id }) => usageInFlight.current.get(id)?.generation !== (sessionGenRef.current[id] ?? 0));
         if (list.length === 0) {
           return summary;
         }
 
-        if (options?.refreshMetadata) {
-          // Metadata refresh is a ChatGPT-only operation; skip Claude accounts.
-          await runWithConcurrency(
-            list.filter((account) => account.provider !== "claude"),
-            async (account) => {
-              await invokeBackend<AccountInfo>("refresh_account_metadata", {
-                accountId: account.id,
-              });
-            },
-            maxConcurrentUsageRequests
-          );
-
-          list = await loadAccounts(true);
-        }
-
-        const accountIds = list.map((account) => account.id);
-        const accountIdSet = new Set(accountIds);
+        const accountIds = [...new Set(list.map((account) => account.id))];
         const usageResults = new Map<string, UsageInfo>();
-
+        const request = invokeBackend<UsageInfo[]>("refresh_all_accounts_usage", { accountIds });
+        const attempts = new Map<string, UsageAttempt>();
         const attemptStamp = Date.now();
-        const genAtStart: Record<string, number> = {};
         accountIds.forEach((id) => {
+          const attempt: UsageAttempt = {
+            generation: sessionGenRef.current[id] ?? 0,
+            result: async () => (await request).find((usage) => usage.account_id === id),
+          };
+          attempts.set(id, attempt);
+          usageInFlight.current.set(id, attempt);
           usageAttemptAtRef.current[id] = attemptStamp;
-          genAtStart[id] = sessionGenRef.current[id] ?? 0;
         });
         summary.total = accountIds.length;
+        const isCurrent = (id: string) => attempts.get(id)?.generation === (sessionGenRef.current[id] ?? 0);
 
         setAccounts((prev) =>
           prev.map((account) =>
-            accountIdSet.has(account.id)
+            isCurrent(account.id)
               ? { ...account, usageLoading: true }
               : account
           )
         );
 
         let networkErrorCount = 0;
+        let currentResults = 0;
 
-        await runWithConcurrency(
-          list,
-          async (account) => {
-            try {
-              const usage = await invokeBackend<UsageInfo>("get_usage", {
-                accountId: account.id,
-              });
-              usageResults.set(account.id, usage);
-            } catch (err) {
-              const message = err instanceof Error ? err.message : String(err);
-              if (isNetworkError(message)) {
-                networkErrorCount++;
-              } else {
-                console.error("Failed to refresh usage:", err);
-                if (!("usage" in account) || !account.usage) {
-                  usageResults.set(
-                    account.id,
-                    buildUsageError(account.id, message, account.plan_type ?? null)
-                  );
-                }
-              }
+        try {
+          const results = await request;
+          for (const usage of results) {
+            if (!isCurrent(usage.account_id)) continue;
+            currentResults++;
+            if (usage.error && isNetworkError(usage.error)) {
+              networkErrorCount++;
+              continue;
             }
-          },
-          maxConcurrentUsageRequests
-        );
+            usageResults.set(usage.account_id, usage);
+          }
+        } catch (error) {
+          if (!accountIds.some(isCurrent)) return { ...summary, total: 0 };
+          setAccounts((prev) => prev.map((account) =>
+            isCurrent(account.id) ? { ...account, usageLoading: false } : account
+          ));
+          throw error;
+        } finally {
+          for (const [id, attempt] of attempts) {
+            if (usageInFlight.current.get(id) === attempt) usageInFlight.current.delete(id);
+          }
+        }
 
         // If every request failed with a network error → we're offline.
         // Don't overwrite account data with errors; just set the offline flag.
-        if (networkErrorCount > 0 && networkErrorCount === list.length) {
+        if (networkErrorCount > 0 && networkErrorCount === currentResults) {
           setNetworkOffline(true);
-          setAccounts((prev) =>
-            prev.map((a) => accountIdSet.has(a.id) ? { ...a, usageLoading: false } : a)
-          );
-          return summary;
         }
 
         // Some succeeded → we're back online (or were never offline).
-        if (networkErrorCount === 0) setNetworkOffline(false);
+        if (currentResults > networkErrorCount) setNetworkOffline(false);
 
         usageResults.forEach((usage, id) => {
-          // A new session arrived while this request ran: its answer is about the old one.
-          if ((sessionGenRef.current[id] ?? 0) !== genAtStart[id]) {
-            usageResults.delete(id);
-            return;
-          }
           if (usage.rate_limited) {
             usageBlockedUntilRef.current[id] = Date.now() + RATE_LIMIT_FRONTEND_BACKOFF_MS;
             summary.rateLimited++;
@@ -368,9 +334,10 @@ export function useAccounts() {
 
         setAccounts((prev) =>
           prev.map((account) => {
+            if (!isCurrent(account.id)) return account;
             const usage = usageResults.get(account.id);
             // Failed in the background with older data on screen: stop the spinner anyway.
-            if (!usage) return accountIdSet.has(account.id) ? { ...account, usageLoading: false } : account;
+            if (!usage) return { ...account, usageLoading: false };
             return applyUsageResult(account, usage);
           })
         );
@@ -380,57 +347,67 @@ export function useAccounts() {
         throw err;
       }
     },
-    [buildUsageError, loadAccounts, maxConcurrentUsageRequests, runWithConcurrency]
+    []
   );
 
   const refreshSingleUsage = useCallback(async (
     accountId: string,
-    options?: { refreshMetadata?: boolean; force?: boolean }
+    options?: { force?: boolean }
   ) => {
-    try {
-      if (options?.refreshMetadata) {
-        await invokeBackend<AccountInfo>("refresh_account_metadata", { accountId });
-        await loadAccounts(true);
-      }
-
-      setAccounts((prev) =>
-        prev.map((a) => a.id === accountId ? { ...a, usageLoading: true } : a)
-      );
-      usageAttemptAtRef.current[accountId] = Date.now();
-      const sessionGen = sessionGenRef.current[accountId] ?? 0;
-      const usage = await invokeBackend<UsageInfo>("get_usage", { accountId, force: options?.force ?? false });
-      if ((sessionGenRef.current[accountId] ?? 0) !== sessionGen) {
-        setAccounts((prev) => prev.map((a) => a.id === accountId ? { ...a, usageLoading: false } : a));
+    const generation = sessionGenRef.current[accountId] ?? 0;
+    const isCurrent = () => (sessionGenRef.current[accountId] ?? 0) === generation;
+    const previous = usageInFlight.current.get(accountId);
+    if (previous?.generation === generation) {
+      try {
+        const usage = await previous.result();
+        return isCurrent() ? usage : undefined;
+      } catch (error) {
+        if (isCurrent()) throw error;
         return undefined;
       }
+    }
+
+    const request = invokeBackend<UsageInfo>("get_usage", { accountId, force: options?.force ?? false });
+    const attempt: UsageAttempt = { generation, result: () => request };
+    usageInFlight.current.set(accountId, attempt);
+    try {
+      setAccounts((prev) =>
+        prev.map((a) => a.id === accountId && isCurrent() ? { ...a, usageLoading: true } : a)
+      );
+      usageAttemptAtRef.current[accountId] = Date.now();
+      const usage = await request;
+      if (!isCurrent()) return undefined;
       setNetworkOffline(false);
       if (usage.rate_limited) {
         usageBlockedUntilRef.current[accountId] = Date.now() + RATE_LIMIT_FRONTEND_BACKOFF_MS;
       }
       setAccounts((prev) =>
-        prev.map((a) => a.id === accountId ? applyUsageResult(a, usage) : a)
+        prev.map((a) => a.id === accountId && isCurrent() ? applyUsageResult(a, usage) : a)
       );
       return usage;
     } catch (err) {
+      if (!isCurrent()) return undefined;
       const message = err instanceof Error ? err.message : String(err);
       if (isNetworkError(message)) {
         setNetworkOffline(true);
         setAccounts((prev) =>
-          prev.map((a) => a.id === accountId ? { ...a, usageLoading: false } : a)
+          prev.map((a) => a.id === accountId && isCurrent() ? { ...a, usageLoading: false } : a)
         );
         throw err;
       }
       console.error("Failed to refresh single usage:", err);
       setAccounts((prev) =>
         prev.map((a) =>
-          a.id === accountId
+          a.id === accountId && isCurrent()
             ? { ...a, usage: a.usage ?? buildUsageError(accountId, message, a.plan_type ?? null), usageLoading: false }
             : a
         )
       );
       throw err;
+    } finally {
+      if (usageInFlight.current.get(accountId) === attempt) usageInFlight.current.delete(accountId);
     }
-  }, [buildUsageError, loadAccounts]);
+  }, [buildUsageError]);
 
   const warmupAccount = useCallback(async (accountId: string) => {
     try {
@@ -454,7 +431,8 @@ export function useAccounts() {
     async (accountId: string) => {
       try {
         await invokeBackend("switch_account", { accountId });
-        await loadAccounts(true); // Preserve usage data
+        sessionGenRef.current[accountId] = (sessionGenRef.current[accountId] ?? 0) + 1;
+        await loadAccounts(true, accountId);
       } catch (err) {
         throw err;
       }
@@ -546,27 +524,20 @@ export function useAccounts() {
   }, []);
 
   const completeOAuthLogin = useCallback(async () => {
-    try {
-      const account = await invokeBackend<AccountInfo>("complete_login");
-      const accountList = await loadAccounts();
-      await refreshUsage(accountList);
-      return account;
-    } catch (err) {
-      throw err;
-    }
-  }, [loadAccounts, refreshUsage]);
+    const account = await invokeBackend<AccountInfo>("complete_login");
+    await loadAccounts(true);
+    void refreshSingleUsage(account.id).catch(() => {});
+    return account;
+  }, [loadAccounts, refreshSingleUsage]);
 
   const completeOAuthReauth = useCallback(async (accountId: string) => {
-    try {
-      const account = await invokeBackend<AccountInfo>("complete_reauth_login", { accountId });
-      sessionGenRef.current[accountId] = (sessionGenRef.current[accountId] ?? 0) + 1;
-      const accountList = await loadAccounts();
-      await refreshUsage(accountList);
-      return account;
-    } catch (err) {
-      throw err;
-    }
-  }, [loadAccounts, refreshUsage]);
+    const account = await invokeBackend<AccountInfo>("complete_reauth_login", { accountId });
+    sessionGenRef.current[accountId] = (sessionGenRef.current[accountId] ?? 0) + 1;
+    delete usageBlockedUntilRef.current[accountId];
+    await loadAccounts(true, accountId);
+    void refreshSingleUsage(accountId, { force: true }).catch(() => {});
+    return account;
+  }, [loadAccounts, refreshSingleUsage]);
 
   const setAccountMail = useCallback(
     (accountId: string, address: string, password: string) =>
@@ -591,9 +562,10 @@ export function useAccounts() {
   const autoRelogin = useCallback(async (accountId: string) => {
     const account = await invokeBackend<AccountInfo>("auto_relogin", { accountId });
     sessionGenRef.current[accountId] = (sessionGenRef.current[accountId] ?? 0) + 1;
+    delete usageBlockedUntilRef.current[accountId];
     // Only the re-logged account: a full batch per auto-login ran into 429s.
     await loadAccounts(true, accountId);
-    await refreshSingleUsage(accountId, { force: true });
+    void refreshSingleUsage(accountId, { force: true }).catch(() => {});
     return account;
   }, [loadAccounts, refreshSingleUsage]);
 
@@ -625,13 +597,15 @@ export function useAccounts() {
   );
 
   const importAccountJson = useCallback(
-    async (contents: string, name: string) => {
+    async (contents: string, name: string, options?: { batch?: boolean }) => {
       const account = await invokeBackend<AccountInfo>("import_account_json", {
         contents,
         name: name || null,
       });
-      const accountList = await loadAccounts();
-      await refreshUsage(accountList);
+      if (!options?.batch) {
+        await loadAccounts(true);
+        await refreshUsage([account]);
+      }
       return account;
     },
     [loadAccounts, refreshUsage]
@@ -776,7 +750,7 @@ export function useAccounts() {
   }, []);
 
   useEffect(() => {
-    loadAccounts().then((accountList) => refreshUsage(accountList));
+    void loadAccounts().then((accountList) => refreshUsage(accountList, { auto: true })).catch(() => {});
 
     // Auto-refresh tick every 60 seconds; per-account pacing inside refreshUsage
     // decides who actually gets fetched (active ~5 min, inactive ~15 min, both
@@ -797,7 +771,7 @@ export function useAccounts() {
       const now = Date.now();
       if (now - lastOnlineRefreshRef.current < 30_000) return;
       lastOnlineRefreshRef.current = now;
-      refreshUsage().catch(() => {});
+      refreshUsage(undefined, { auto: true }).catch(() => {});
     };
     const handleOffline = () => setNetworkOffline(true);
     window.addEventListener("online", handleOnline);

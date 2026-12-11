@@ -14,9 +14,10 @@ use futures::{stream, StreamExt};
 /// Get usage info for a specific account
 #[tauri::command]
 pub async fn get_usage(account_id: String, force: Option<bool>) -> Result<UsageInfo, String> {
-    let account = get_account(&account_id)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("Account not found: {account_id}"))?;
+    let account = super::run_blocking(move || {
+        get_account(&account_id).map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("Account not found: {account_id}"))
+    }).await?;
 
     let key = format!("usage:{}", account.name);
     let usage = match get_account_usage(&account, force.unwrap_or(false)).await {
@@ -32,28 +33,12 @@ pub async fn get_usage(account_id: String, force: Option<bool>) -> Result<UsageI
         (None, Some(true)) => crate::applog::log_change(&key, "WARN", &format!("{}: sign-in refused, showing cached figures", account.name)),
         _ => crate::applog::clear_key(&key),
     }
-    if let Err(error) = update_account_usage_cache(&account, &usage) {
-        crate::applog::log_change(&format!("usage-storage:{account_id}"), "ERROR", &format!("{error:#}"));
-    }
-    if usage.error.is_none() && usage.from_cache != Some(true) {
-        // The rate-limit endpoint reports the plan the account is on *right now*.
-        // Persist it so a downgrade (Team seat revoked, Plus lapsed) shows up
-        // everywhere — list, tray, card — instead of the label frozen at the
-        // moment the account was added. This is a plain metadata write: unlike
-        // refresh_account_metadata it touches no token.
-        if let Some(plan) = usage.plan_type.as_deref() {
-            if !plan.is_empty() && account.plan_type.as_deref() != Some(plan) {
-                let _ = update_account_metadata(
-                    &account_id,
-                    None,
-                    None,
-                    Some(plan.to_string()),
-                    None,
-                );
-            }
+    super::run_blocking(move || {
+        if let Err(error) = update_account_usage_cache(&account, &usage) {
+            crate::applog::log_change(&format!("usage-storage:{}", account.id), "ERROR", &format!("{error:#}"));
         }
-    }
-    Ok(usage)
+        Ok(usage)
+    }).await
 }
 
 /// Force-refresh account metadata for a specific account.
@@ -99,15 +84,21 @@ pub async fn refresh_account_metadata(account_id: String) -> Result<AccountInfo,
 
 /// Refresh usage info for all accounts
 #[tauri::command]
-pub async fn refresh_all_accounts_usage() -> Result<Vec<UsageInfo>, String> {
-    let store = load_accounts().map_err(|e| e.to_string())?;
-    let usage_list = refresh_all_usage(&store.accounts).await;
-    for usage in &usage_list {
-        if let Some(account) = store.accounts.iter().find(|account| account.id == usage.account_id) {
-            let _ = update_account_usage_cache(account, usage);
-        }
+pub async fn refresh_all_accounts_usage(account_ids: Option<Vec<String>>) -> Result<Vec<UsageInfo>, String> {
+    let mut store = tokio::task::spawn_blocking(load_accounts)
+        .await.map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    if let Some(ids) = account_ids {
+        let ids: std::collections::HashSet<_> = ids.into_iter().collect();
+        store.accounts.retain(|account| ids.contains(&account.id));
     }
-    Ok(usage_list)
+    let usage_list = refresh_all_usage(&store.accounts, store.active_account_id.as_deref()).await;
+    tokio::task::spawn_blocking(move || {
+        crate::auth::storage::update_usage_batch(&store.accounts, &usage_list)?;
+        Ok::<_, anyhow::Error>(usage_list)
+    })
+    .await.map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
 }
 
 /// Send a minimal warm-up request for one account

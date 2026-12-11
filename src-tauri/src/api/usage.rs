@@ -140,6 +140,10 @@ struct AccountsCheckEntitlement {
 /// ignores the local cooldown gate and tries the network for real, so a stale
 /// 429 cooldown never blocks the user until an app restart.
 pub async fn get_account_usage(account: &StoredAccount, force: bool) -> Result<UsageInfo> {
+    get_account_usage_with_active(account, force, None).await
+}
+
+async fn get_account_usage_with_active(account: &StoredAccount, force: bool, active: Option<bool>) -> Result<UsageInfo> {
     // A closed account is not polled: every request is a pointless failed sign-in.
     // Only a fresh login (or "the account works again") clears the marker.
     if account.extra.contains_key(DEACTIVATED_KEY) {
@@ -182,7 +186,7 @@ pub async fn get_account_usage(account: &StoredAccount, force: bool) -> Result<U
                 reset_credits_applicable: None,
             })
         }
-        AuthData::ChatGPT { .. } => get_usage_with_chatgpt_auth(account).await,
+        AuthData::ChatGPT { .. } => get_usage_with_chatgpt_auth(account, active).await,
         AuthData::ClaudeOAuth { .. } => get_usage_with_claude_auth(account, force).await,
     }
 }
@@ -240,13 +244,15 @@ pub async fn fetch_chatgpt_account_metadata(
     })
 }
 
-async fn get_usage_with_chatgpt_auth(account: &StoredAccount) -> Result<UsageInfo> {
+async fn get_usage_with_chatgpt_auth(account: &StoredAccount, active: Option<bool>) -> Result<UsageInfo> {
     // A usage GET does not rotate an OAuth refresh token.  We may therefore read
     // a parked account with its stored *access* token, but must never refresh or
     // sync that account here: a refresh-token exchange can invalidate another
     // client holding the same session.
-    let store = load_accounts()?;
-    let is_active = store.active_account_id.as_deref() == Some(account.id.as_str());
+    let is_active = match active {
+        Some(active) => active,
+        None => load_accounts()?.active_account_id.as_deref() == Some(account.id.as_str()),
+    };
     if !is_active {
         let (access_token, chatgpt_account_id) = extract_chatgpt_auth(account)?;
         let response = send_chatgpt_usage_request(access_token, chatgpt_account_id).await?;
@@ -265,7 +271,7 @@ async fn get_usage_with_chatgpt_auth(account: &StoredAccount) -> Result<UsageInf
             }
             let body = response.text().await.unwrap_or_default();
             if is_deactivated_body(&body) {
-                mark_deactivated(&account.id);
+                mark_deactivated(account).await;
                 return Ok(deactivated_info(&account.id));
             }
             let mut info = UsageInfo::error(
@@ -275,7 +281,7 @@ async fn get_usage_with_chatgpt_auth(account: &StoredAccount) -> Result<UsageInf
             info.error_kind = Some("auth_revoked".to_string());
             return Ok(info);
         }
-        return parse_usage_response(&account.id, &account.name, response).await;
+        return parse_usage_response(account, response).await;
     }
 
     // Active account: re-read whatever the Codex CLI wrote to auth.json.
@@ -309,14 +315,14 @@ async fn get_usage_with_chatgpt_auth(account: &StoredAccount) -> Result<UsageInf
                 if let Some(limited) = handle_rate_limited_response(&retried.id, &retry_response) {
                     return Ok(limited);
                 }
-                return parse_usage_response(&retried.id, &retried.name, retry_response).await;
+                return parse_usage_response(&retried, retry_response).await;
             }
         }
 
         // The first 401 may already say the account is closed.
         let body = response.text().await.unwrap_or_default();
         if is_deactivated_body(&body) {
-            mark_deactivated(&fresh_account.id);
+            mark_deactivated(&fresh_account).await;
             return Ok(deactivated_info(&fresh_account.id));
         }
         // Not a revoked account: the CLI simply has not refreshed the token yet.
@@ -328,7 +334,7 @@ async fn get_usage_with_chatgpt_auth(account: &StoredAccount) -> Result<UsageInf
         return Ok(info);
     }
 
-    parse_usage_response(&fresh_account.id, &fresh_account.name, response).await
+    parse_usage_response(&fresh_account, response).await
 }
 
 /// True when this account's stored ChatGPT access token is already past its
@@ -406,16 +412,23 @@ fn deactivated_info(account_id: &str) -> UsageInfo {
     info
 }
 
-pub(crate) fn mark_deactivated(account_id: &str) {
-    let _ = crate::auth::with_store(|store| {
-        if let Some(a) = store.accounts.iter_mut().find(|a| a.id == account_id) {
-            if !a.extra.contains_key(DEACTIVATED_KEY) {
-                a.extra.insert(DEACTIVATED_KEY.into(), serde_json::Value::String(chrono::Utc::now().to_rfc3339()));
-                return Ok(((), true));
-            }
-        }
-        Ok(((), false))
-    });
+pub(crate) async fn mark_deactivated(observed: &StoredAccount) {
+    let observed = observed.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        crate::auth::with_store(|store| {
+            let changed = store.accounts.iter_mut().find(|account| account.id == observed.id)
+                .is_some_and(|account| apply_deactivation(account, &observed));
+            Ok(((), changed))
+        })
+    }).await;
+}
+
+fn apply_deactivation(account: &mut StoredAccount, observed: &StoredAccount) -> bool {
+    if account.auth_data != observed.auth_data || account.extra.contains_key(DEACTIVATED_KEY) {
+        return false;
+    }
+    account.extra.insert(DEACTIVATED_KEY.into(), Value::String(Utc::now().to_rfc3339()));
+    true
 }
 
 fn is_cloudflare_challenge(body: &str) -> bool {
@@ -426,8 +439,7 @@ fn is_cloudflare_challenge(body: &str) -> bool {
 }
 
 async fn parse_usage_response(
-    account_id: &str,
-    account_name: &str,
+    account: &StoredAccount,
     response: reqwest::Response,
 ) -> Result<UsageInfo> {
     let status = response.status();
@@ -436,9 +448,9 @@ async fn parse_usage_response(
     if !status.is_success() {
         let body = response.text().await.unwrap_or_default();
         println!("[Usage] Error response: {body}");
-        let info = classified_http_error(account_id, status, &body);
+        let info = classified_http_error(&account.id, status, &body);
         if info.error_kind.as_deref() == Some("deactivated") {
-            mark_deactivated(account_id);
+            mark_deactivated(account).await;
         }
         return Ok(info);
     }
@@ -457,10 +469,10 @@ async fn parse_usage_response(
 
     println!("[Usage] Parsed plan_type: {}", payload.plan_type);
 
-    let usage = convert_payload_to_usage_info(account_id, payload);
+    let usage = convert_payload_to_usage_info(&account.id, payload);
     println!(
         "[Usage] {} - primary: {:?}%, plan: {:?}",
-        account_name, usage.primary_used_percent, usage.plan_type
+        account.name, usage.primary_used_percent, usage.plan_type
     );
 
     Ok(usage)
@@ -629,7 +641,7 @@ fn parked_claude_usage(account: &StoredAccount) -> UsageInfo {
 }
 
 async fn send_claude_usage_request(access_token: &str) -> Result<reqwest::Response> {
-    let client = reqwest::Client::new();
+    let client = crate::http_client()?;
     println!("[Usage] Requesting: {CLAUDE_OAUTH_USAGE_API}");
 
     client
@@ -796,7 +808,7 @@ fn warmup_model_candidates() -> Vec<String> {
 }
 
 async fn warmup_with_api_key(api_key: &str) -> Result<()> {
-    let client = reqwest::Client::new();
+    let client = crate::http_client()?;
     let payload = build_warmup_payload("gpt-5.4-mini", false, true);
     let response = client
         .post(format!("{OPENAI_API}/responses"))
@@ -921,7 +933,7 @@ async fn send_chatgpt_get_request(
     access_token: &str,
     chatgpt_account_id: Option<&str>,
 ) -> Result<reqwest::Response> {
-    let client = reqwest::Client::new();
+    let client = crate::http_client()?;
     let headers = build_chatgpt_headers(access_token, chatgpt_account_id)?;
     println!("[Usage] Requesting: {url}");
 
@@ -939,7 +951,7 @@ async fn send_chatgpt_warmup_request(
     model: &str,
     stream: bool,
 ) -> Result<reqwest::Response> {
-    let client = reqwest::Client::new();
+    let client = crate::http_client()?;
     let headers = build_chatgpt_headers(access_token, chatgpt_account_id)?;
     let payload = build_warmup_payload(model, stream, false);
 
@@ -1084,21 +1096,21 @@ fn extract_credits(credits: Option<CreditStatusDetails>) -> Option<CreditStatusD
 }
 
 /// Refresh all account usage
-pub async fn refresh_all_usage(accounts: &[StoredAccount]) -> Vec<UsageInfo> {
+pub async fn refresh_all_usage(accounts: &[StoredAccount], active_id: Option<&str>) -> Vec<UsageInfo> {
     println!("[Usage] Refreshing usage for {} accounts", accounts.len());
 
-    let concurrency = accounts.len().min(10).max(1);
+    const CONCURRENCY: usize = 6;
     let results: Vec<UsageInfo> = stream::iter(accounts.iter().cloned())
         .map(|account| async move {
-            match get_account_usage(&account, false).await {
+            match get_account_usage_with_active(&account, false, Some(active_id == Some(account.id.as_str()))).await {
                 Ok(info) => info,
                 Err(e) => {
                     println!("[Usage] Error for {}: {}", account.name, e);
-                    UsageInfo::error(account.id.clone(), e.to_string())
+                    UsageInfo::error(account.id.clone(), format!("{e:#}"))
                 }
             }
         })
-        .buffer_unordered(concurrency)
+        .buffer_unordered(CONCURRENCY)
         .collect()
         .await;
 
@@ -1109,6 +1121,26 @@ pub async fn refresh_all_usage(accounts: &[StoredAccount]) -> Vec<UsageInfo> {
 #[cfg(test)]
 mod deactivated_tests {
     use super::*;
+
+    #[test]
+    fn a_deactivation_reply_cannot_mark_a_renewed_session() {
+        let mut observed = StoredAccount::new_api_key("Example".into(), "unused".into());
+        let session = |access: &str| AuthData::ChatGPT {
+            id_token: "fixture-id".into(),
+            access_token: access.into(),
+            refresh_token: "fixture-refresh".into(),
+            account_id: None,
+        };
+        observed.auth_data = session("old");
+        let mut renewed = observed.clone();
+        renewed.auth_data = session("new");
+        assert!(!apply_deactivation(&mut renewed, &observed));
+        assert!(!renewed.extra.contains_key(DEACTIVATED_KEY));
+        let current = renewed.clone();
+        assert!(apply_deactivation(&mut renewed, &current));
+        assert!(renewed.extra.contains_key(DEACTIVATED_KEY));
+        assert!(!apply_deactivation(&mut renewed, &current));
+    }
 
     #[test]
     fn recognises_a_closed_account_but_not_an_expired_token() {

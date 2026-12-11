@@ -5,7 +5,7 @@ use crate::auth::{
     get_active_account, import_from_auth_json, import_from_auth_json_contents,
     import_from_claude_credentials, import_from_claude_credentials_contents, load_accounts,
     reconcile_active_account_with_current_auth, refresh_claude_tokens, remove_account,
-    save_accounts, set_active_account, set_active_claude_account, switch_to_account,
+    set_active_account, set_active_claude_account, switch_to_account,
     switch_to_claude_account, touch_account,
 };
 use crate::auth::desktop_state::{keep_local_preferences, owner_scope, LocalDesktopState};
@@ -47,7 +47,6 @@ const FULL_FILE_VERSION: u8 = 1;
 const FULL_SALT_LEN: usize = 16;
 const FULL_NONCE_LEN: usize = 24;
 const FULL_KDF_ITERATIONS: u32 = 210_000;
-const FULL_PRESET_PASSPHRASE: &str = "gT7kQ9mV2xN4pL8sR1dH6zW3cB5yF0uJ_aE7nK2tP9vM4rX1";
 
 const MAX_IMPORT_JSON_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_IMPORT_FILE_BYTES: u64 = 8 * 1024 * 1024;
@@ -78,6 +77,10 @@ struct SlimAccountPayload {
 /// List all accounts with their info
 #[tauri::command]
 pub async fn list_accounts() -> Result<Vec<AccountInfo>, String> {
+    super::run_blocking(list_accounts_from_disk).await
+}
+
+fn list_accounts_from_disk() -> Result<Vec<AccountInfo>, String> {
     let _ = reconcile_active_account_with_current_auth();
     let _ = crate::auth::switcher::reconcile_active_claude_account();
     let store = load_accounts().map_err(|e| e.to_string())?;
@@ -134,22 +137,18 @@ pub async fn add_codex_account_from_active_session(name: String) -> Result<Accou
 /// connector logins stored in the same file stay. accounts.json is untouched.
 #[tauri::command]
 pub async fn clear_claude_active_session() -> Result<(), String> {
-
-    // Capture any rotated tokens for the active account before deleting the
-    // file — otherwise the stored copy keeps a stale (revoked) refresh_token.
-    let store = load_accounts().map_err(|e| e.to_string())?;
-    if let Some(active_id) = store.active_claude_account_id.as_deref() {
-        let _ = crate::auth::storage::sync_claude_tokens_from_file(active_id);
-    }
-
-    crate::auth::switcher::write_claude_session(None).map_err(|e| e.to_string())?;
-    // Clear the active pointer so the UI reflects the logged-out state.
-    let mut store = load_accounts().map_err(|e| e.to_string())?;
-    if store.active_claude_account_id.is_some() {
-        store.active_claude_account_id = None;
-        save_accounts(&store).map_err(|e| e.to_string())?;
-    }
-    Ok(())
+    let _switch = SWITCH_LOCK.lock().await;
+    crate::auth::with_store(|store| {
+        let active = store.active_claude_account_id.as_deref();
+        if let (Some(id), Some(credentials)) = (active, crate::auth::switcher::read_claude_session()?) {
+            if let Some(account) = store.accounts.iter_mut().find(|account| account.id == id) {
+                account.sync_claude_credentials(&credentials);
+            }
+        }
+        crate::auth::switcher::write_claude_session(None)?;
+        Ok(((), store.active_claude_account_id.take().is_some()))
+    })
+    .map_err(|e| e.to_string())
 }
 
 /// Add a Claude account by reading the currently active ~/.claude/.credentials.json.
@@ -166,7 +165,7 @@ pub async fn add_claude_account_from_active_session(
     let content = serde_json::to_string(&session).map_err(|e| e.to_string())?;
     let account =
         import_from_claude_credentials_contents(&content, name).map_err(|e| e.to_string())?;
-    let stored = add_new_claude_account(account)?;
+    let stored = crate::auth::storage::add_account_checked(account, true).map_err(|e| e.to_string())?;
 
     let store = load_accounts().map_err(|e| e.to_string())?;
     let active_id = store.active_account_id.as_deref();
@@ -179,45 +178,45 @@ pub async fn add_claude_account_from_active_session(
 /// Used when the user re-authenticated outside the switcher.
 #[tauri::command]
 pub async fn update_active_claude_account_from_file() -> Result<(), String> {
-    let file_creds = crate::auth::switcher::read_claude_session()
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "Claude Code is not signed in".to_string())?;
+    let _switch = SWITCH_LOCK.lock().await;
+    crate::auth::with_store(|store| {
+        let file_creds = crate::auth::switcher::read_claude_session()?
+            .context("Claude Code is not signed in")?;
 
-    let mut store = load_accounts().map_err(|e| e.to_string())?;
-    let active_id = store
-        .active_claude_account_id
-        .clone()
-        .ok_or_else(|| "No active Claude account to update".to_string())?;
+        let active_id = store
+            .active_claude_account_id
+            .clone()
+            .context("No active Claude account to update")?;
 
-    let account = store
-        .accounts
-        .iter_mut()
-        .find(|a| a.id == active_id)
-        .ok_or_else(|| "Active Claude account not found in store".to_string())?;
+        let account = store
+            .accounts
+            .iter_mut()
+            .find(|a| a.id == active_id)
+            .context("Active Claude account not found in store")?;
 
-    match &mut account.auth_data {
-        AuthData::ClaudeOAuth {
-            access_token,
-            refresh_token,
-            expires_at,
-            scopes,
-            subscription_type,
-            rate_limit_tier,
-            organization_uuid,
-        } => {
-            *access_token = file_creds.claude_ai_oauth.access_token;
-            *refresh_token = file_creds.claude_ai_oauth.refresh_token;
-            *expires_at = file_creds.claude_ai_oauth.expires_at;
-            *scopes = file_creds.claude_ai_oauth.scopes;
-            *subscription_type = file_creds.claude_ai_oauth.subscription_type;
-            *rate_limit_tier = file_creds.claude_ai_oauth.rate_limit_tier;
-            *organization_uuid = file_creds.organization_uuid;
+        match &mut account.auth_data {
+            AuthData::ClaudeOAuth {
+                access_token,
+                refresh_token,
+                expires_at,
+                scopes,
+                subscription_type,
+                rate_limit_tier,
+                organization_uuid,
+            } => {
+                *access_token = file_creds.claude_ai_oauth.access_token;
+                *refresh_token = file_creds.claude_ai_oauth.refresh_token;
+                *expires_at = file_creds.claude_ai_oauth.expires_at;
+                *scopes = file_creds.claude_ai_oauth.scopes;
+                *subscription_type = file_creds.claude_ai_oauth.subscription_type;
+                *rate_limit_tier = file_creds.claude_ai_oauth.rate_limit_tier;
+                *organization_uuid = file_creds.organization_uuid;
+            }
+            _ => anyhow::bail!("Active account is not a Claude OAuth account"),
         }
-        _ => return Err("Active account is not a Claude OAuth account".to_string()),
-    }
 
-    save_accounts(&store).map_err(|e| e.to_string())?;
-    Ok(())
+        Ok(((), true))
+    }).map_err(|e| e.to_string())
 }
 
 /// Get the currently active account
@@ -280,26 +279,6 @@ pub async fn add_account_from_auth_json_text(
     ))
 }
 
-/// Store a freshly imported Claude account, refusing a second copy of one that
-/// is already stored: two entries sharing a refresh-token chain would rotate it
-/// out from under each other and both end up signed out.
-fn add_new_claude_account(account: StoredAccount) -> Result<StoredAccount, String> {
-    if let AuthData::ClaudeOAuth { refresh_token, access_token, .. } = &account.auth_data {
-        let store = load_accounts().map_err(|e| e.to_string())?;
-        let existing = store.accounts.iter().find(|a| {
-            matches!(&a.auth_data, AuthData::ClaudeOAuth { refresh_token: r, access_token: t, .. }
-                if r == refresh_token || t == access_token)
-        });
-        if let Some(existing) = existing {
-            return Err(format!(
-                "This Claude account is already added as '{}'",
-                existing.name
-            ));
-        }
-    }
-    add_account(account).map_err(|e| e.to_string())
-}
-
 /// Add a Claude account from a .credentials.json file
 #[tauri::command]
 pub async fn add_claude_account_from_file(
@@ -307,7 +286,7 @@ pub async fn add_claude_account_from_file(
     name: String,
 ) -> Result<AccountInfo, String> {
     let account = import_from_claude_credentials(&path, name).map_err(|e| e.to_string())?;
-    let stored = add_new_claude_account(account)?;
+    let stored = crate::auth::storage::add_account_checked(account, true).map_err(|e| e.to_string())?;
 
     let store = load_accounts().map_err(|e| e.to_string())?;
     let active_id = store.active_account_id.as_deref();
@@ -327,7 +306,7 @@ pub async fn add_claude_account_from_credentials_text(
 ) -> Result<AccountInfo, String> {
     let account =
         import_from_claude_credentials_contents(&contents, name).map_err(|e| e.to_string())?;
-    let stored = add_new_claude_account(account)?;
+    let stored = crate::auth::storage::add_account_checked(account, true).map_err(|e| e.to_string())?;
 
     let store = load_accounts().map_err(|e| e.to_string())?;
     let active_id = store.active_account_id.as_deref();
@@ -347,7 +326,8 @@ static PENDING_CODEX_RESTART: std::sync::Mutex<Option<crate::commands::process::
 /// Switch to a different account
 #[tauri::command]
 pub async fn switch_account(account_id: String) -> Result<(), String> {
-    let store = load_accounts().map_err(|e| e.to_string())?;
+    let switch = SWITCH_LOCK.lock().await;
+    let store = super::run_blocking(|| load_accounts().map_err(|e| e.to_string())).await?;
 
     // Find the account
     let account = store
@@ -361,21 +341,19 @@ pub async fn switch_account(account_id: String) -> Result<(), String> {
         // by some other tool would shadow this OAuth login ("connectors disabled …
         // takes precedence"). Wipe every override so Claude Code actually uses the
         // account we're switching to via ~/.claude/.credentials.json.
-        let _ = crate::commands::gateway::clear_claude_auth_overrides();
-        // Before switching, sync the currently active Claude account's tokens
-        // from the live .credentials.json so our DB stays up-to-date.
-        if let Some(active_claude_id) = store.active_claude_account_id.as_deref() {
-            if active_claude_id != account_id {
-                let _ = crate::auth::storage::sync_claude_tokens_from_file(active_claude_id);
+        let incoming_id = account_id.clone();
+        let (switch, account) = super::run_blocking(move || {
+            let _ = crate::commands::gateway::clear_claude_auth_overrides();
+            if let Some(active_claude_id) = store.active_claude_account_id.as_deref() {
+                if active_claude_id != incoming_id {
+                    let _ = crate::auth::storage::sync_claude_tokens_from_file(active_claude_id);
+                }
             }
-        }
-        // Reload store after potential sync
-        let store = load_accounts().map_err(|e| e.to_string())?;
-        let account = store
-            .accounts
-            .iter()
-            .find(|a| a.id == account_id)
-            .ok_or_else(|| format!("Account not found: {account_id}"))?;
+            let account = load_accounts().map_err(|e| e.to_string())?
+                .accounts.into_iter().find(|a| a.id == incoming_id)
+                .ok_or_else(|| format!("Account not found: {incoming_id}"))?;
+            Ok((switch, account))
+        }).await?;
 
         // We're about to make this account active and nothing else on this
         // machine owns its credential yet (Claude Code only refreshes whichever
@@ -385,30 +363,38 @@ pub async fn switch_account(account_id: String) -> Result<(), String> {
         // switch with the (possibly stale) stored token, same as before.
         let account = if let AuthData::ClaudeOAuth { expires_at, .. } = &account.auth_data {
             if claude_token_expired(*expires_at) {
-                match refresh_claude_tokens(account).await {
+                match refresh_claude_tokens(&account).await {
                     Ok(refreshed) => refreshed,
                     Err(err) => {
                         println!("[Auth] Pre-switch Claude token refresh failed: {err}");
-                        account.clone()
+                        account
                     }
                 }
             } else {
-                account.clone()
+                account
             }
         } else {
-            account.clone()
+            account
         };
 
-        switch_to_claude_account(&account).map_err(|e| e.to_string())?;
-        set_active_claude_account(&account_id).map_err(|e| e.to_string())?;
-        touch_account(&account_id).map_err(|e| e.to_string())?;
-        return Ok(());
+        return super::run_blocking(move || {
+            let _switch = switch;
+            switch_to_claude_account(&account).map_err(|e| e.to_string())?;
+            set_active_claude_account(&account_id).map_err(|e| e.to_string())?;
+            touch_account(&account_id).map_err(|e| e.to_string())
+        }).await;
     }
 
     // One switch at a time (window and tray), and no token rotation in between:
     // a refresh finishing mid-switch would write the old account back to auth.json.
-    let _switch = SWITCH_LOCK.lock().await;
-    let _refresh = crate::auth::token_refresh::REFRESH_LOCK.lock().await;
+    let refresh = crate::auth::token_refresh::REFRESH_LOCK.lock().await;
+    super::run_blocking(move || {
+        let (_switch, _refresh) = (switch, refresh);
+        switch_codex_account_on_disk(account_id)
+    }).await
+}
+
+fn switch_codex_account_on_disk(account_id: String) -> Result<(), String> {
     let store = load_accounts().map_err(|e| e.to_string())?;
     let outgoing_scope = crate::auth::read_current_auth().ok().flatten()
         .and_then(|auth| auth.tokens)
@@ -440,16 +426,11 @@ pub async fn switch_account(account_id: String) -> Result<(), String> {
         pending.clone()
     };
     if !running_pids.is_empty() {
-        tokio::task::spawn_blocking(move || {
-            terminate_codex_processes(&running_pids)?;
-            let (remaining, _) = snapshot_restart_target()?;
-            if !remaining.is_empty() {
-                anyhow::bail!("Codex started again before the account could be switched (PIDs: {remaining:?})");
-            }
-            Ok(())
-        })
-            .await.map_err(|e| e.to_string())?
-            .map_err(|e| e.to_string())?;
+        terminate_codex_processes(&running_pids).map_err(|e| e.to_string())?;
+        let (remaining, _) = snapshot_restart_target().map_err(|e| e.to_string())?;
+        if !remaining.is_empty() {
+            return Err(format!("Codex started again before the account could be switched (PIDs: {remaining:?})"));
+        }
     }
 
     let chat = match (before_close, capture_chat()) {
@@ -510,6 +491,7 @@ pub async fn switch_account(account_id: String) -> Result<(), String> {
             #[cfg(windows)]
             {
                 let _ = std::process::Command::new("taskkill")
+                    .creation_flags(CREATE_NO_WINDOW)
                     .args(["/F", "/PID", &pid.to_string()])
                     .output();
             }
@@ -518,7 +500,7 @@ pub async fn switch_account(account_id: String) -> Result<(), String> {
 
     let _ = reconcile_active_account_with_current_auth();
     let restore_draft = switched.is_ok().then_some(delayed_draft).flatten().zip(chat);
-    let restarted = tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
+    let restarted = (|| -> anyhow::Result<bool> {
         // The Windows desktop can be discovered even if a previous attempt left it closed.
         if !cfg!(windows) && restart_target.is_none() {
             return Ok(false);
@@ -533,7 +515,7 @@ pub async fn switch_account(account_id: String) -> Result<(), String> {
         #[cfg(not(windows))]
         let _ = restore_draft;
         Ok(started)
-    }).await.map_err(|e| e.to_string())?;
+    })();
     if matches!(restarted, Ok(true)) {
         *PENDING_CODEX_RESTART.lock().map_err(|e| e.to_string())? = None;
     }
@@ -693,8 +675,9 @@ pub async fn import_account_json(
 /// revoked server-side — the shared copy keeps working; you sign in afresh.
 #[tauri::command]
 pub async fn remove_account_and_session(account_id: String) -> Result<(), String> {
-    use crate::auth::switcher::{get_claude_credentials_file, get_codex_auth_file};
+    use crate::auth::switcher::get_codex_auth_file;
 
+    let _switch = SWITCH_LOCK.lock().await;
     let store = load_accounts().map_err(|e| e.to_string())?;
     let account = store
         .accounts
@@ -709,19 +692,18 @@ pub async fn remove_account_and_session(account_id: String) -> Result<(), String
         }
     };
 
-    if was_active {
-        let path = match provider {
-            AccountProvider::Codex => {
-                // A running Codex holds the tokens in memory and would refresh them.
-                let (pids, _) = snapshot_restart_target().map_err(|e| e.to_string())?;
-                if !pids.is_empty() {
-                    terminate_codex_processes(&pids).map_err(|e| e.to_string())?;
-                }
-                get_codex_auth_file()
-            }
-            AccountProvider::Claude => get_claude_credentials_file(),
-        }
+    if was_active && provider == AccountProvider::Claude {
+        crate::auth::switcher::write_claude_session(None).map_err(|e| e.to_string())?;
+    }
+    if was_active && provider == AccountProvider::Codex {
+        // A running Codex holds the tokens in memory and may refresh them.
+        tokio::task::spawn_blocking(|| {
+            let (pids, _) = snapshot_restart_target()?;
+            terminate_codex_processes(&pids)
+        })
+        .await.map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())?;
+        let path = get_codex_auth_file().map_err(|e| e.to_string())?;
         if path.exists() {
             fs::remove_file(&path).map_err(|e| e.to_string())?;
         }
@@ -783,20 +765,24 @@ pub async fn import_accounts_slim_text(payload: String) -> Result<ImportAccounts
 /// Export full account config as an encrypted file.
 #[tauri::command]
 pub async fn export_accounts_full_encrypted_file(path: String, passphrase: Option<String>) -> Result<(), String> {
-    let store = load_accounts().map_err(|e| e.to_string())?;
     let pass = passphrase.filter(|p| p.trim().chars().count() >= 8)
         .ok_or_else(|| "Пароль файла — минимум 8 символов".to_string())?;
-    let encrypted = encode_full_encrypted_store(&store, &pass)
-        .map_err(|e| e.to_string())?;
-    write_encrypted_file(&path, &encrypted).map_err(|e| e.to_string())?;
-    Ok(())
+    super::run_blocking(move || {
+        let store = load_accounts().map_err(|e| e.to_string())?;
+        let encrypted = encode_full_encrypted_store(&store, &pass).map_err(|e| e.to_string())?;
+        write_encrypted_file(&path, &encrypted).map_err(|e| e.to_string())
+    }).await
 }
 
 /// Export full account config as encrypted bytes for browser clients.
-pub async fn export_accounts_full_encrypted_bytes() -> Result<Vec<u8>, String> {
-    let store = load_accounts().map_err(|e| e.to_string())?;
-    let store = codex_only_store(&store);
-    encode_full_encrypted_store(&store, FULL_PRESET_PASSPHRASE).map_err(|e| e.to_string())
+pub async fn export_accounts_full_encrypted_bytes(passphrase: String) -> Result<Vec<u8>, String> {
+    if passphrase.trim().chars().count() < 8 {
+        return Err("Пароль файла — минимум 8 символов".into());
+    }
+    super::run_blocking(move || {
+        let store = load_accounts().map_err(|e| e.to_string())?;
+        encode_full_encrypted_store(&store, &passphrase).map_err(|e| e.to_string())
+    }).await
 }
 
 /// Import full account config from an encrypted file, skipping existing accounts.
@@ -805,17 +791,12 @@ pub async fn import_accounts_full_encrypted_file(
     path: String,
     passphrase: Option<String>,
 ) -> Result<ImportAccountsSummary, String> {
-    let encrypted = read_encrypted_file(&path).map_err(|e| e.to_string())?;
-    // A user password first, then the built-in phrase older files were written with.
-    let imported = passphrase
-        .filter(|p| !p.is_empty())
-        .and_then(|p| decode_full_encrypted_store(&encrypted, &p).ok())
-        .map(Ok)
-        .unwrap_or_else(|| decode_full_encrypted_store(&encrypted, FULL_PRESET_PASSPHRASE))
-        .map_err(|_| "Не удалось открыть файл: неверный пароль или файл повреждён".to_string())?;
-    validate_imported_store(&imported).map_err(|e| e.to_string())?;
-
-    restore_full_store(imported)
+    let passphrase = passphrase.filter(|p| !p.is_empty())
+        .ok_or_else(|| "Введите пароль файла".to_string())?;
+    super::run_blocking(move || {
+        let encrypted = read_encrypted_file(&path).map_err(|e| e.to_string())?;
+        import_full_store_bytes(&encrypted, &passphrase)
+    }).await
 }
 
 /// Merge an imported store into the CURRENT one under the store lock, so a token
@@ -832,11 +813,14 @@ fn import_into_store(imported: AccountsStore) -> Result<ImportAccountsSummary, S
 
 fn restore_full_store(imported: AccountsStore) -> Result<ImportAccountsSummary, String> {
     crate::auth::with_store(|store| {
-        crate::backups::snapshot(store, "before-import", None)?;
-        let total_in_payload = imported.accounts.len();
-        let previous_count = store.accounts.len();
-        let changed = crate::backups::merge(store, imported);
-        let imported_count = store.accounts.len() - previous_count;
+        let total_in_payload = imported.profile_count();
+        let mut merged = store.clone();
+        let changed = crate::backups::merge(&mut merged, imported);
+        let imported_count = merged.profile_count() - store.profile_count();
+        if changed {
+            crate::backups::snapshot(store, "before-import", None)?;
+            *store = merged;
+        }
         Ok((ImportAccountsSummary {
             total_in_payload,
             imported_count,
@@ -849,9 +833,14 @@ fn restore_full_store(imported: AccountsStore) -> Result<ImportAccountsSummary, 
 /// Import full account config from encrypted bytes uploaded through the browser UI.
 pub async fn import_accounts_full_encrypted_bytes(
     bytes: Vec<u8>,
+    passphrase: String,
 ) -> Result<ImportAccountsSummary, String> {
-    let imported =
-        decode_full_encrypted_store(&bytes, FULL_PRESET_PASSPHRASE).map_err(|e| e.to_string())?;
+    super::run_blocking(move || import_full_store_bytes(&bytes, &passphrase)).await
+}
+
+fn import_full_store_bytes(bytes: &[u8], passphrase: &str) -> Result<ImportAccountsSummary, String> {
+    let imported = decode_full_encrypted_store(bytes, passphrase)
+        .map_err(|_| "Не удалось открыть файл: неверный пароль или файл повреждён".to_string())?;
     validate_imported_store(&imported).map_err(|e| e.to_string())?;
     restore_full_store(imported)
 }
@@ -895,27 +884,18 @@ fn find_antigravity_processes() -> anyhow::Result<Vec<u32>> {
 
     #[cfg(windows)]
     {
-        // Use tasklist on Windows
-        // For Windows we might need a more precise WMI query to get command line args,
-        // but for now we look for codex.exe PIDs and verify they're not ours
-        let output = std::process::Command::new("tasklist")
+        let output = std::process::Command::new("powershell.exe")
             .creation_flags(CREATE_NO_WINDOW)
-            .args(["/FI", "IMAGENAME eq codex.exe", "/FO", "CSV", "/NH"])
+            .args(["-NoProfile", "-NonInteractive", "-Command", r#"
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new()
+Get-CimInstance Win32_Process -Filter "Name='codex.exe'" |
+  Where-Object { $_.ExecutablePath -match '\.(antigravity|vscode[^\\]*)\\extensions\\openai\.chatgpt([.-]|\\)' -and
+                 $_.CommandLine -match '\sapp-server(\s|$)' } |
+  ForEach-Object ProcessId
+"#])
             .output()?;
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        for line in stdout.lines() {
-            let parts: Vec<&str> = line.split(',').collect();
-            if parts.len() > 1 {
-                let name = parts[0].trim_matches('"').to_lowercase();
-                if name == "codex.exe" {
-                    let pid_str = parts[1].trim_matches('"');
-                    if let Ok(pid) = pid_str.parse::<u32>() {
-                        pids.push(pid);
-                    }
-                }
-            }
-        }
+        anyhow::ensure!(output.status.success(), "Could not read IDE plugin processes");
+        pids.extend(String::from_utf8_lossy(&output.stdout).lines().filter_map(|line| line.trim().parse::<u32>().ok()));
     }
 
     Ok(pids)
@@ -1303,33 +1283,6 @@ fn validate_imported_store(store: &AccountsStore) -> anyhow::Result<()> {
     }
 
     Ok(())
-}
-
-fn codex_only_store(store: &AccountsStore) -> AccountsStore {
-    let accounts = store
-        .accounts
-        .iter()
-        .filter(|account| account.provider == AccountProvider::Codex)
-        .cloned()
-        .collect::<Vec<_>>();
-    let active_account_id = store
-        .active_account_id
-        .as_ref()
-        .filter(|id| accounts.iter().any(|account| &account.id == *id))
-        .cloned();
-
-    AccountsStore {
-        version: store.version,
-        accounts,
-        active_account_id,
-        active_claude_account_id: None,
-        masked_account_ids: store.masked_account_ids.clone(),
-        gateway_accounts: store.gateway_accounts.clone(),
-        active_gateway_id: store.active_gateway_id.clone(),
-        zcode_accounts: store.zcode_accounts.clone(),
-        active_zcode_account_id: store.active_zcode_account_id.clone(),
-        ..Default::default()
-    }
 }
 
 fn merge_accounts_store(

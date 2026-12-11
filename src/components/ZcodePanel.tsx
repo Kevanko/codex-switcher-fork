@@ -1,6 +1,8 @@
-import { useCallback, useEffect, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent } from "react";
+import { ActionDialog, type DialogAction } from "./ModalDialog";
 import {
   Boxes,
+  Search,
   Check,
   Clock,
   Coins,
@@ -96,10 +98,12 @@ function totalRemaining(plan: ZcodePlanInfo | null | undefined): number | null {
 export function ZcodePanel({
   language,
   onAccountsChange,
+  backupRevision,
   looks,
   onLookChange,
 }: {
   language: "ru" | "en";
+  backupRevision: number;
   onAccountsChange?: (accounts: ZcodeAccountInfo[]) => void;
   /** Shared with the Codex and Claude lists so one store owns every mark. */
   looks: Record<string, AccountLook>;
@@ -107,13 +111,41 @@ export function ZcodePanel({
 }) {
   const ru = language === "ru";
   const [items, setItems] = useState<ZcodeAccountInfo[]>([]);
+  const [query, setQuery] = useState("");
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [action, setAction] = useState<DialogAction | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [capturing, setCapturing] = useState(false);
   const [draftName, setDraftName] = useState("");
   const [menu, setMenu] = useState<{ id: string; x: number; y: number } | null>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const element = menuRef.current;
+    if (!menu || !element) return;
+    const place = () => {
+      const { width, height } = element.getBoundingClientRect();
+      element.style.left = `${Math.max(8, Math.min(menu.x, innerWidth - width - 8))}px`;
+      element.style.top = `${Math.max(8, Math.min(menu.y, innerHeight - height - 8))}px`;
+    };
+    place();
+    const observer = new ResizeObserver(place);
+    observer.observe(element);
+    window.addEventListener("resize", place);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", place);
+    };
+  }, [menu]);
+  useEffect(() => {
+    if (!menu) return;
+    const dismiss = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setMenu(null);
+    };
+    window.addEventListener("keydown", dismiss);
+    return () => window.removeEventListener("keydown", dismiss);
+  }, [menu]);
   const [editingName, setEditingName] = useState(false);
   const [nameDraft, setNameDraft] = useState("");
   const nameInputRef = useRef<HTMLInputElement>(null);
@@ -130,7 +162,7 @@ export function ZcodePanel({
     }
   }, [onAccountsChange]);
 
-  useEffect(() => { void load(); }, [load]);
+  useEffect(() => { void load(); }, [load, backupRevision]);
 
   const run = async (key: string, f: () => Promise<unknown>) => {
     setBusy(key);
@@ -147,7 +179,9 @@ export function ZcodePanel({
     }
   };
 
-  const selected = items.find((a) => a.id === selectedId) ?? items.find((a) => a.is_active) ?? items[0] ?? null;
+  const search = query.trim().toLocaleLowerCase();
+  const shown = items.filter(({ name }) => name.toLocaleLowerCase().includes(search));
+  const selected = shown.find((a) => a.id === selectedId) ?? shown.find((a) => a.is_active) ?? shown[0] ?? null;
 
   useEffect(() => {
     setNameDraft(selected?.name ?? "");
@@ -178,12 +212,28 @@ export function ZcodePanel({
   };
 
   const importFromFile = async () => {
-    const path = await pickZcodeCredentialsFile();
-    if (!path) return;
-    const suggested = ru_en(ru, "Импорт", "Imported") + " " + new Date().toLocaleDateString(ru ? "ru-RU" : "en-GB");
-    const name = window.prompt(ru_en(ru, "Название для импортированного аккаунта", "Name for the imported account"), suggested);
-    if (!name?.trim()) return;
-    await run("import", () => invokeBackend("import_zcode_account_from_file", { name: name.trim(), path }));
+    try {
+      const path = await pickZcodeCredentialsFile();
+      if (!path) return;
+      const suggested = ru_en(ru, "Импорт", "Imported") + " " + new Date().toLocaleDateString(ru ? "ru-RU" : "en-GB");
+      setAction({
+        title: ru_en(ru, "Импорт аккаунта ZCode", "Import ZCode account"),
+        confirm: ru_en(ru, "Импортировать", "Import"),
+        field: { label: ru_en(ru, "Имя аккаунта", "Account name"), initial: suggested },
+        run: (name) => void run("import", () => invokeBackend("import_zcode_account_from_file", { name, path })),
+      });
+    } catch (error) {
+      setError(String(error));
+    }
+  };
+
+  const remove = (account: ZcodeAccountInfo) => {
+    setAction({
+      title: ru_en(ru, `Удалить «${account.name}»?`, `Delete “${account.name}”?`),
+      confirm: ru_en(ru, "Удалить", "Delete"),
+      danger: true,
+      run: () => void run(account.id, () => invokeBackend("delete_zcode_account", { id: account.id })),
+    });
   };
 
   const capture = async () => {
@@ -205,11 +255,9 @@ export function ZcodePanel({
           <div className="ctx-scrim" onClick={() => setMenu(null)} onContextMenu={(e) => { e.preventDefault(); setMenu(null); }} />
           <div
             className="ctx"
+            ref={menuRef}
             role="menu"
-            style={{
-              left: Math.min(menu.x, window.innerWidth - 210),
-              top: Math.min(menu.y, window.innerHeight - 190),
-            }}
+            style={{ maxHeight: "calc(100vh - 16px)", overflowY: "auto" }}
           >
             <div className="ctx-head">{menuTarget.name}</div>
             <button
@@ -257,8 +305,7 @@ export function ZcodePanel({
               role="menuitem"
               onClick={() => {
                 setMenu(null);
-                if (!confirm(ru_en(ru, `Удалить «${menuTarget.name}»?`, `Delete "${menuTarget.name}"?`))) return;
-                void run(menuTarget.id, () => invokeBackend("delete_zcode_account", { id: menuTarget.id }));
+                remove(menuTarget);
               }}
             >
               <Trash2 size={14} /> {ru_en(ru, "Удалить", "Delete")}
@@ -269,11 +316,13 @@ export function ZcodePanel({
       {/* Left column: snapshot list */}
       <div className="col-list">
         <div className="list-head">
-          <div className="filters">
-            <span className="chip is-active" style={{ pointerEvents: "none" }}>
-              <Boxes size={12} /> ZCode
-            </span>
-            <span style={{ flex: 1 }} />
+          <label className="search">
+            <Search size={14} />
+            <input value={query} onChange={(event) => setQuery(event.target.value)}
+              placeholder={ru_en(ru, "Поиск аккаунтов…", "Search accounts…")}
+              aria-label={ru_en(ru, "Поиск аккаунтов", "Search accounts")} />
+          </label>
+          <div className="filters cli-list-actions">
             <button type="button" className="chip" title={ru_en(ru, "Обновить", "Reload")} onClick={() => void load()}>
               <RefreshCcw size={12} />
             </button>
@@ -322,12 +371,12 @@ export function ZcodePanel({
 
         <div className="acc-list">
           {error && (
-            <div style={{ padding: "12px 16px", color: "var(--bad)", fontFamily: "var(--mono)", fontSize: 11.5, lineHeight: 1.5 }}>
+            <div className="zcode-list-copy is-error" role="alert">
               {error}
             </div>
           )}
           {items.length === 0 ? (
-            <div style={{ padding: "26px 16px", color: "var(--text-3)", fontFamily: "var(--mono)", fontSize: 11.5, lineHeight: 1.8 }}>
+            <div className="zcode-list-copy">
               <div style={{ color: "var(--text-2)", marginBottom: 8 }}>{ru_en(ru, "Снимков пока нет.", "No snapshots yet.")}</div>
               {ru_en(
                 ru,
@@ -336,7 +385,7 @@ export function ZcodePanel({
               )}
             </div>
           ) : (
-            items.map((a) => {
+            shown.map((a) => {
               const dot = a.is_active ? "var(--accent)" : "var(--text-3)";
               const tint = colorHex(looks[a.id]?.color);
               return (
@@ -384,7 +433,7 @@ export function ZcodePanel({
                           <span className="acc-pct" style={{ color: a.is_active ? "var(--accent)" : "var(--text)" }}>
                             {formatUnits(tokens)}
                           </span>
-                          <span className="acc-sub" style={{ fontSize: 10 }}>{ru_en(ru, "токенов GLM", "GLM tokens")}</span>
+                          <span className="acc-sub">{ru_en(ru, "токенов GLM", "GLM tokens")}</span>
                         </>
                       );
                     })()}
@@ -465,12 +514,6 @@ export function ZcodePanel({
                   </div>
 
                   <div className="dhead-tags">
-                    {selected.is_active && (
-                      <span className="tag tag--accent">
-                        <span className="tag-dot" style={{ background: "var(--accent)" }} />
-                        {ru_en(ru, "АКТИВНЫЙ", "ACTIVE")}
-                      </span>
-                    )}
                     <span className="tag tag--neutral">
                       <Boxes size={11} /> Z.ai / ZCode
                     </span>
@@ -478,11 +521,7 @@ export function ZcodePanel({
                 </div>
 
                 <div className="dhead-actions">
-                  {selected.is_active ? (
-                    <button type="button" className="btn btn--ghost btn--md" disabled>
-                      <Check size={15} /> {ru_en(ru, "Активен", "Active")}
-                    </button>
-                  ) : (
+                  {!selected.is_active && (
                     <button
                       type="button"
                       className="btn btn--primary btn--md"
@@ -495,7 +534,7 @@ export function ZcodePanel({
                         }
                       }}
                     >
-                      {busy === selected.id ? <RefreshCcw size={15} className="spin" /> : <Zap size={15} />}
+                      {busy === selected.id ? <Loader2 size={15} className="spin" /> : <Zap size={15} />}
                       {busy === selected.id ? ru_en(ru, "Переключение…", "Switching…") : ru_en(ru, "Переключить", "Switch")}
                     </button>
                   )}
@@ -505,11 +544,11 @@ export function ZcodePanel({
               {error && (
                 <div className="banner banner--bad">
                   <X size={17} />
-                  <div className="banner-txt" style={{ fontFamily: "var(--mono)", fontSize: 12 }}>{error}</div>
+                  <div className="banner-txt">{error}</div>
                 </div>
               )}
               {notice && (
-                <div className="banner banner--warn">
+                <div className="banner zcode-notice" role="status">
                   <Check size={17} />
                   <div className="banner-txt">{notice}</div>
                 </div>
@@ -529,7 +568,7 @@ export function ZcodePanel({
                           className="limit-pct"
                           style={{
                             color: selected.entitlement === "coding" ? "var(--tier-plus)" : "var(--text-2)",
-                            display: "inline-flex", alignItems: "center", gap: 6, fontSize: 14,
+                            display: "inline-flex", alignItems: "center", gap: 6,
                           }}
                         >
                           <ZcodeMark entitlement={selected.entitlement} size={14} />
@@ -543,7 +582,7 @@ export function ZcodePanel({
                         <div className="limit-item" key={plan.name + String(plan.ends_at)}>
                           <div className="limit-top">
                             <span className="limit-label">{plan.name}</span>
-                            <span className="limit-pct" style={{ fontSize: 12, color: plan.status === "active" ? "var(--ok)" : "var(--text-3)" }}>
+                            <span className="limit-pct" style={{ color: plan.status === "active" ? "var(--ok)" : "var(--text-3)" }}>
                               {plan.status === "active" ? ru_en(ru, "активна", "active") : plan.status}
                             </span>
                           </div>
@@ -560,7 +599,7 @@ export function ZcodePanel({
                           <div className="limit-item" key={balance.show_name + String(balance.total_units)}>
                             <div className="limit-top">
                               <span className="limit-label">{balance.show_name}</span>
-                              <span className="limit-pct" style={{ fontSize: 14 }}>
+                              <span className="limit-pct">
                                 {formatUnits(left)}
                               </span>
                             </div>
@@ -603,16 +642,6 @@ export function ZcodePanel({
                       <span className="meta-key">{ru_en(ru, "Снимок создан", "Captured")}</span>
                       <span className="meta-val">{formatDate(selected.created_at, ru)}</span>
                     </div>
-                    <div className="meta-row">
-                      <span className="meta-key">{ru_en(ru, "План", "Plan")}</span>
-                      <span className="meta-val" style={selected.entitlement === "coding" ? { color: "var(--tier-plus)" } : undefined}>
-                        {planName(selected.entitlement, ru)}
-                      </span>
-                    </div>
-                    <div className="meta-row">
-                      <span className="meta-key">{ru_en(ru, "Токенов GLM", "GLM tokens")}</span>
-                      <span className="meta-val">{formatUnits(totalRemaining(selected.plan))}</span>
-                    </div>
                   </div>
                 </div>
               </div>
@@ -627,10 +656,7 @@ export function ZcodePanel({
                   className="icon-btn icon-btn--md"
                   title={ru_en(ru, "Удалить", "Delete")}
                   disabled={busy !== null}
-                  onClick={() => {
-                    if (!confirm(ru_en(ru, `Удалить «${selected.name}»?`, `Delete "${selected.name}"?`))) return;
-                    void run(selected.id, () => invokeBackend("delete_zcode_account", { id: selected.id }));
-                  }}
+                  onClick={() => remove(selected)}
                 >
                   <Trash2 size={16} />
                 </button>
@@ -639,6 +665,7 @@ export function ZcodePanel({
           </div>
         )}
       </div>
+      {action && <ActionDialog action={action} cancel={ru_en(ru, "Отмена", "Cancel")} onClose={() => setAction(null)} />}
     </div>
   );
 }

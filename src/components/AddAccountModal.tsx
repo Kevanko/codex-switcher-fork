@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useState } from "react";
+import { dismissAfterFade } from "./ModalDialog";
 import {
   ArrowUpFromLine,
   ClipboardPaste,
@@ -28,6 +29,8 @@ import { OPENAI_PHONE_URL, splitMailInput } from "../lib/mail";
 
 interface AddAccountModalProps {
   isOpen: boolean;
+  notification?: { message: string; isError: boolean } | null;
+  onNotificationOutlet?: (element: HTMLDivElement | null) => void;
   onClose: () => void;
   onImportFile: (source: FileSource, name: string) => Promise<void>;
   onImportClaudeFile: (source: FileSource, name: string) => Promise<void>;
@@ -62,6 +65,8 @@ const MAIL_CODE_LIFETIME = 10 * 60 * 1000;
 
 export function AddAccountModal({
   isOpen,
+  notification,
+  onNotificationOutlet,
   onClose,
   onImportFile,
   onImportClaudeFile,
@@ -94,10 +99,12 @@ export function AddAccountModal({
   const [fileSource, setFileSource] = useState<FileSource | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [signInCompleted, setSignInCompleted] = useState(false);
   const [oauthPending, setOauthPending] = useState(false);
   const [authUrl, setAuthUrl] = useState("");
   const [copied, setCopied] = useState(false);
   const [sessionCleared, setSessionCleared] = useState(false);
+  const [confirmClearSession, setConfirmClearSession] = useState(false);
   const [pasted, setPasted] = useState("");
   const [mailAddr, setMailAddr] = useState("");
   const [mailPass, setMailPass] = useState("");
@@ -169,8 +176,14 @@ export function AddAccountModal({
       setAuthUrl("");
       setOauthPending(false);
       setCopied(false);
+      setMailAddr("");
+      setMailPass("");
+      setAccountPass("");
+      setLoginCode(null);
+      setCodeCopied(false);
+      setSignInCompleted(false);
     }
-  }, [isOpen, isReauthorize, lockedAccountName]);
+  }, [isOpen, isReauthorize, lockedAccountName, mailAccountId]);
 
   const resetForm = () => {
     setActiveTab(initialTab);
@@ -181,6 +194,7 @@ export function AddAccountModal({
     setOauthPending(false);
     setAuthUrl("");
     setCopied(false);
+    setSignInCompleted(false);
     setSessionCleared(false);
     setPasted("");
     setMailAddr("");
@@ -213,14 +227,17 @@ export function AddAccountModal({
   };
 
   const dismiss = () => {
-    if (!isReauthorize) minimize();
-    else if (!loading && !cancelling) discard();
+    if (confirmClearSession) { if (!loading) setConfirmClearSession(false); return; }
+    if (signInCompleted) { dismissAfterFade(dialogRef.current, finishForm); return; }
+    if (!isReauthorize) dismissAfterFade(dialogRef.current, minimize);
+    else if (!loading && !cancelling) dismissAfterFade(dialogRef.current, discard);
   };
 
   const selectTab = (tab: Tab) => {
     setActiveTab(tab);
     setError(null);
     setConfirmDiscard(false);
+    setConfirmClearSession(false);
   };
 
   const handleOAuthLogin = async () => {
@@ -248,6 +265,7 @@ export function AddAccountModal({
       setOauthPending(true);
       setLoading(false);
       const done = (await onCompleteOAuth()) as { id?: string; email?: string | null } | undefined;
+      setSignInCompleted(true);
       if (accountPass && done?.id && onSaveAccountPassword) {
         if (mailAddr.trim().toLowerCase() !== done.email?.toLowerCase()) {
           setOauthPending(false);
@@ -346,6 +364,7 @@ export function AddAccountModal({
   if (!isOpen) return null;
 
   const handleSubmit = () => {
+    if (signInCompleted) { finishForm(); return; }
     if (activeTab === "paste") { void handleImportJson(); return; }
     if (isClaude) {
       void (activeTab === "auto" ? handleAddFromSession() : handleImportFile());
@@ -355,6 +374,7 @@ export function AddAccountModal({
   };
 
   const submitLabel = () => {
+    if (signInCompleted) return ru ? "Готово" : "Done";
     if (loading) return t.common.working;
     if (activeTab === "paste") return ru ? "Добавить аккаунт" : "Add account";
     if (isClaude) return activeTab === "auto"
@@ -510,26 +530,33 @@ export function AddAccountModal({
                     : "Already logged in? Enter a name and click «Add account». Want a different account — clear the active session first."}
                 </div>
               )}
-              <button
+              {!confirmClearSession ? <button
                 type="button"
                 className="ui-action-button is-ghost"
                 style={{ alignSelf: "flex-start", color: "var(--bad)" }}
                 disabled={loading || sessionCleared}
-                onClick={async () => {
+                onClick={() => setConfirmClearSession(true)}
+              >
+                {ru ? "Удалить активную сессию" : "Clear active session"}
+              </button> : <div className="confirm-session">
+                <p className="setting-hint" role="status">{ru ? "Выйти из активной сессии Claude Code?" : "Sign out of the active Claude Code session?"}</p>
+                <div className="modal-footer">
+                  <button type="button" className="btn btn--ghost btn--md" autoFocus disabled={loading} onClick={() => setConfirmClearSession(false)}>{t.common.cancel}</button>
+                  <button type="button" className="btn btn--danger btn--md" disabled={loading} onClick={async () => {
                   try {
                     setLoading(true);
                     setError(null);
                     await onClearClaudeSession();
                     setSessionCleared(true);
+                    setConfirmClearSession(false);
                   } catch (err) {
                     setError(err instanceof Error ? err.message : String(err));
                   } finally {
                     setLoading(false);
                   }
-                }}
-              >
-                {ru ? "Удалить активную сессию" : "Clear active session"}
-              </button>
+                  }}>{ru ? "Выйти" : "Sign out"}</button>
+                </div>
+              </div>}
             </div>
           )}
 
@@ -725,6 +752,11 @@ export function AddAccountModal({
           )}
         </div>
 
+        <div className="dialog-notifications" aria-live="polite" ref={onNotificationOutlet}>
+          {notification && <div className={"toast" + (notification.isError ? " toast--bad" : " toast--ok")}>
+            {notification.message}
+          </div>}
+        </div>
         <div className="add-account-actions">
           {!isReauthorize && confirmDiscard && (
             <div className="inline-alert is-warning" role="status">
@@ -745,7 +777,7 @@ export function AddAccountModal({
               type="button"
               className="ui-action-button is-primary"
               onClick={confirmDiscard ? discard : handleSubmit}
-              disabled={confirmDiscard ? loading || cancelling : submitDisabled}
+              disabled={signInCompleted ? loading || cancelling : confirmDiscard ? loading || cancelling : submitDisabled}
             >
               {confirmDiscard ? (ru ? "Удалить" : "Discard") : submitLabel()}
             </button>

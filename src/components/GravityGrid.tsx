@@ -36,17 +36,40 @@ function hexToRgb(hex: string): [number, number, number] {
 
 export function GravityGrid({ theme, accent }: { theme: string; accent: string }) {
   const ref = useRef<HTMLCanvasElement>(null);
+  const appearance = useRef({ theme, accent });
+  const repaint = useRef<(() => void) | null>(null);
+  useEffect(() => {
+    appearance.current = { theme, accent };
+    repaint.current?.();
+  }, [theme, accent]);
 
   useEffect(() => {
     const canvas = ref.current;
     const ctx = canvas?.getContext("2d");
     if (!canvas || !ctx) return;
 
-    const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    const line = theme === "light" ? [38, 52, 74] : [140, 154, 176];
-    const acc = hexToRgb(accent);
-    const baseAlpha = theme === "light" ? 0.05 : 0.055;
-
+    const motion = window.matchMedia("(prefers-reduced-motion: reduce)");
+    let reduce = motion.matches;
+    let baseAlpha = 0;
+    const ALPHA_BUCKETS = 24;
+    const COLOR_BUCKETS = 10;
+    const NUM_BUCKETS = ALPHA_BUCKETS * COLOR_BUCKETS;
+    const heads = new Int32Array(NUM_BUCKETS);
+    const styles: string[] = [];
+    let starts = new Int32Array(0), ends = new Int32Array(0), links = new Int32Array(0);
+    const updateStyles = () => {
+      const light = appearance.current.theme === "light";
+      baseAlpha = light ? 0.05 : 0.055;
+      const line = light ? [38, 52, 74] : [140, 154, 176];
+      const accentColor = hexToRgb(appearance.current.accent);
+      for (let key = 0; key < NUM_BUCKETS; key++) {
+        const mix = Math.floor(key / ALPHA_BUCKETS) / (COLOR_BUCKETS - 1);
+        const alpha = (key % ALPHA_BUCKETS + 0.5) / ALPHA_BUCKETS * 0.6;
+        const [r, g, b] = line.map((channel, i) => Math.round(channel + (accentColor[i] - channel) * mix));
+        styles[key] = `rgba(${r},${g},${b},${alpha})`;
+      }
+    };
+    updateStyles();
     let cols = 0, rows = 0, W = 0, H = 0;
     let topH = 56; // bottom of the draggable topbar — a dead zone for the effect
     let ox = new Float32Array(0), oy = new Float32Array(0);
@@ -68,6 +91,10 @@ export function GravityGrid({ theme, accent }: { theme: string; accent: string }
       cols = Math.ceil((W + 2 * MARGIN) / CELL) + 1;
       rows = Math.ceil((H + 2 * MARGIN) / CELL) + 1;
       const n = cols * rows;
+      starts = new Int32Array(n * 2);
+      ends = new Int32Array(n * 2);
+      links = new Int32Array(n * 2);
+      if (!active && intensity === 0) { mouse.x = W / 2; mouse.y = H / 2; }
       ox = new Float32Array(n); oy = new Float32Array(n);
       cx = new Float32Array(n); cy = new Float32Array(n);
       ph = new Float32Array(n); br = new Float32Array(n);
@@ -80,24 +107,13 @@ export function GravityGrid({ theme, accent }: { theme: string; accent: string }
       }
     };
 
-    // Edges are bucketed by quantized colour + alpha so the whole grid draws in a
-    // few dozen stroke() calls instead of one per segment (~7500/frame) — the main
-    // cost win while the cursor moves. The quantization is invisible at these low
-    // alphas. ponytail: 24×10 buckets is plenty; bump only if banding ever shows.
-    const ALPHA_BUCKETS = 24;
-    const COLOR_BUCKETS = 10;
-    const NUM_BUCKETS = ALPHA_BUCKETS * COLOR_BUCKETS;
-
-    // Perf: the grid used to redraw at 60 fps for as long as the cursor was inside
-    // the window (~10-14% CPU/GPU doing nothing). Now: a cursor
-    // that stops moving for 1.2 s counts as "gone" so the loop settles and sleeps.
     const FRAME_MS = 15; // ~60 fps; the idle sleep below is the real saving
     const IDLE_MS = 1200;
     let lastFrame = 0;
     let lastMove = 0;
 
     const draw = (t: number) => {
-      if (t - lastFrame < FRAME_MS) { raf = requestAnimationFrame(draw); return; }
+      if (running && t - lastFrame < FRAME_MS) { raf = requestAnimationFrame(draw); return; }
       lastFrame = t;
       if (active && t - lastMove > IDLE_MS) active = false;
       intensity += ((active ? 1 : 0) - intensity) * INTENSITY_EASE;
@@ -133,7 +149,8 @@ export function GravityGrid({ theme, accent }: { theme: string; accent: string }
       }
       ctx.lineWidth = 1;
       // Collect every segment into its colour+alpha bucket...
-      const buckets: (Path2D | null)[] = new Array(NUM_BUCKETS).fill(null);
+      heads.fill(-1);
+      let segment = 0;
       const addSeg = (a: number, b: number) => {
         const prox = (br[a] + br[b]) * 0.5;
         const m = prox * prox; // color mix stays tight around the actual cursor
@@ -146,10 +163,10 @@ export function GravityGrid({ theme, accent }: { theme: string; accent: string }
         let mi = (m * (COLOR_BUCKETS - 1) + 0.5) | 0;
         if (mi >= COLOR_BUCKETS) mi = COLOR_BUCKETS - 1;
         const key = mi * ALPHA_BUCKETS + ai;
-        let path = buckets[key];
-        if (!path) { path = new Path2D(); buckets[key] = path; }
-        path.moveTo(cx[a], cy[a]);
-        path.lineTo(cx[b], cy[b]);
+        starts[segment] = a;
+        ends[segment] = b;
+        links[segment] = heads[key];
+        heads[key] = segment++;
       };
       for (let r = 0; r < rows; r++) {
         for (let c = 0; c < cols; c++) {
@@ -160,17 +177,15 @@ export function GravityGrid({ theme, accent }: { theme: string; accent: string }
       }
       // ...then stroke each non-empty bucket once with its representative style.
       for (let key = 0; key < NUM_BUCKETS; key++) {
-        const path = buckets[key];
-        if (!path) continue;
-        const mi = (key / ALPHA_BUCKETS) | 0;
-        const ai = key % ALPHA_BUCKETS;
-        const m = COLOR_BUCKETS > 1 ? mi / (COLOR_BUCKETS - 1) : 0;
-        const alpha = (ai + 0.5) / ALPHA_BUCKETS * 0.6;
-        const cr = Math.round(line[0] + (acc[0] - line[0]) * m);
-        const cg = Math.round(line[1] + (acc[1] - line[1]) * m);
-        const cb = Math.round(line[2] + (acc[2] - line[2]) * m);
-        ctx.strokeStyle = `rgba(${cr},${cg},${cb},${alpha})`;
-        ctx.stroke(path);
+        if (heads[key] < 0) continue;
+        ctx.beginPath();
+        for (let edge = heads[key]; edge >= 0; edge = links[edge]) {
+          const a = starts[edge], b = ends[edge];
+          ctx.moveTo(cx[a], cy[a]);
+          ctx.lineTo(cx[b], cy[b]);
+        }
+        ctx.strokeStyle = styles[key];
+        ctx.stroke();
       }
       // Stop looping once the scene has fully settled (no cursor, intensity and
       // afterglow both faded to nothing) or the window is hidden — this is what
@@ -199,6 +214,7 @@ export function GravityGrid({ theme, accent }: { theme: string; accent: string }
     // edge starts the smooth relax even if the leave event is swallowed by the
     // draggable topbar.
     const onMove = (e: MouseEvent) => {
+      if (reduce) return;
       mouse.x = e.clientX; mouse.y = e.clientY;
       lastMove = performance.now();
       // The draggable topbar is a dead zone: hovering it counts as "cursor gone"
@@ -214,8 +230,23 @@ export function GravityGrid({ theme, accent }: { theme: string; accent: string }
     // Minimised / background / other-tab: pause entirely (the real CPU win).
     const onVisibility = () => { if (document.hidden) stop(); else schedule(); };
 
+    const onMotion = () => {
+      reduce = motion.matches;
+      if (reduce) {
+        stop();
+        active = false;
+        intensity = 0;
+        cx.set(ox); cy.set(oy); br.fill(0);
+        draw(performance.now());
+      }
+    };
+    repaint.current = () => {
+      updateStyles();
+      if (!running && !document.hidden) draw(performance.now());
+    };
     build();
     if (reduce) draw(0); else schedule();
+    motion.addEventListener("change", onMotion);
     window.addEventListener("mousemove", onMove, { passive: true });
     window.addEventListener("mouseout", onOut);
     document.addEventListener("mouseleave", onLeave);
@@ -225,6 +256,8 @@ export function GravityGrid({ theme, accent }: { theme: string; accent: string }
 
     return () => {
       stop();
+      repaint.current = null;
+      motion.removeEventListener("change", onMotion);
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseout", onOut);
       document.removeEventListener("mouseleave", onLeave);
@@ -232,7 +265,7 @@ export function GravityGrid({ theme, accent }: { theme: string; accent: string }
       window.removeEventListener("resize", onResize);
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [theme, accent]);
+  }, []);
 
   return <canvas ref={ref} className="bg-fx" aria-hidden="true" />;
 }

@@ -53,6 +53,12 @@ pub struct AccountsStore {
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
+impl AccountsStore {
+    pub(crate) fn profile_count(&self) -> usize {
+        self.accounts.len() + self.claude_token_accounts.len() + self.gateway_accounts.len() + self.zcode_accounts.len()
+    }
+}
+
 impl Default for AccountsStore {
     fn default() -> Self {
         Self {
@@ -1082,7 +1088,7 @@ mod tests {
 /// cannot call the billing API on a snapshot's behalf. It reads the numbers
 /// ZCode already fetched instead, which also means a parked snapshot honestly
 /// shows the figures from the moment it was captured.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct ZcodePlanInfo {
     #[serde(default)]
     pub plans: Vec<ZcodePlanEntry>,
@@ -1091,7 +1097,7 @@ pub struct ZcodePlanInfo {
     pub captured_at: Option<DateTime<Utc>>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ZcodePlanEntry {
     #[serde(default)]
     pub name: String,
@@ -1102,7 +1108,7 @@ pub struct ZcodePlanEntry {
     pub ends_at: Option<i64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ZcodeBalance {
     /// Model the quota applies to, e.g. "GLM-5.3-Flash".
     #[serde(default)]

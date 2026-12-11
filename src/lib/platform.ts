@@ -15,9 +15,19 @@ export async function invokeBackend<T>(
     return invoke<T>(command, args);
   }
 
+  const fragment = new URLSearchParams(window.location.hash.slice(1));
+  const supplied = fragment.get("token");
+  if (supplied && window.isSecureContext) {
+    sessionStorage.setItem("switcher.web.token", supplied);
+    history.replaceState(null, "", window.location.pathname + window.location.search);
+  }
+  const token = sessionStorage.getItem("switcher.web.token");
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  if (token && window.isSecureContext) headers.Authorization = `Bearer ${token}`;
+
   const response = await fetch(`/api/invoke/${command}`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers,
     body: JSON.stringify(args ?? {}),
   });
 
@@ -114,7 +124,7 @@ export async function exportFullBackupFile(passphrase: string): Promise<boolean>
     return true;
   }
 
-  const contentsBase64 = await invokeBackend<string>("export_accounts_full_encrypted_bytes");
+  const contentsBase64 = await invokeBackend<string>("export_accounts_full_encrypted_bytes", { passphrase });
   downloadBase64File(
     contentsBase64,
     "codex-switcher-full.cswf",
@@ -145,6 +155,7 @@ export async function importFullBackupFile(passphrase: string): Promise<ImportAc
   const contentsBase64 = await fileToBase64(selected);
   return invokeBackend<ImportAccountsSummary>("import_accounts_full_encrypted_bytes", {
     contentsBase64,
+    passphrase,
   });
 }
 
@@ -195,32 +206,13 @@ async function pickBrowserFile(accept: string): Promise<File | null> {
     input.type = "file";
     input.accept = accept;
     input.style.display = "none";
-    let settled = false;
-
     const finish = (file: File | null) => {
-      if (settled) return;
-      settled = true;
-      window.removeEventListener("focus", handleWindowFocus);
       input.remove();
       resolve(file);
     };
-
-    const handleWindowFocus = () => {
-      window.setTimeout(() => {
-        finish(input.files?.[0] ?? null);
-      }, 0);
-    };
-
-    input.addEventListener(
-      "change",
-      () => {
-        finish(input.files?.[0] ?? null);
-      },
-      { once: true }
-    );
-
+    input.addEventListener("change", () => finish(input.files?.[0] ?? null), { once: true });
+    input.addEventListener("cancel", () => finish(null), { once: true });
     document.body.appendChild(input);
-    window.addEventListener("focus", handleWindowFocus, { once: true });
     input.click();
   });
 }

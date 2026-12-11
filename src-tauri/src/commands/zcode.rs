@@ -36,6 +36,10 @@ fn entitlement(config_json: &str) -> &'static str {
 
 #[tauri::command]
 pub async fn list_zcode_accounts() -> Result<Vec<ZcodeAccountInfo>, String> {
+    super::run_blocking(list_zcode_accounts_from_disk).await
+}
+
+fn list_zcode_accounts_from_disk() -> Result<Vec<ZcodeAccountInfo>, String> {
     with_store(|store| {
         let mut changed = false;
         // Live credentials drift as ZCode rotates tokens. Only a positive match
@@ -68,8 +72,10 @@ pub async fn list_zcode_accounts() -> Result<Vec<ZcodeAccountInfo>, String> {
                 changed = true;
             }
             if let Some(plan) = active.activated_at.and_then(read_live_plan) {
-                active.plan = Some(plan);
-                changed = true;
+                if active.plan.as_ref() != Some(&plan) {
+                    active.plan = Some(plan);
+                    changed = true;
+                }
             }
         }
         let accounts = store
@@ -123,6 +129,10 @@ pub async fn capture_zcode_account(name: String) -> Result<ZcodeAccountInfo, Str
 }
 #[tauri::command]
 pub async fn activate_zcode_account(id: String) -> Result<(), String> {
+    super::run_blocking(move || activate_zcode_account_on_disk(id)).await
+}
+
+fn activate_zcode_account_on_disk(id: String) -> Result<(), String> {
     if !load_accounts()
         .map_err(|e| e.to_string())?
         .zcode_accounts
@@ -202,12 +212,43 @@ pub async fn rename_zcode_account(id: String, name: String) -> Result<(), String
     })
     .map_err(|e| e.to_string())
 }
-fn atomic_write(path:&std::path::Path,data:&str)->Result<()>{let tmp=path.with_extension("switcher.tmp");fs::write(&tmp,data)?;if path.exists(){fs::remove_file(path)?}fs::rename(tmp,path)?;Ok(())}
-#[cfg(windows)] fn close_zcode()->Result<()>{let _=Command::new("taskkill").args(["/F","/T","/IM","ZCode.exe"]).status();std::thread::sleep(std::time::Duration::from_millis(700));Ok(())}
+fn atomic_write(path:&std::path::Path,data:&str)->Result<()>{crate::auth::storage::replace_private_file(path, data.as_bytes())}
+#[cfg(windows)]
+fn close_zcode() -> Result<()> {
+    let _ = hidden_command("taskkill").args(["/F", "/T", "/IM", "ZCode.exe"]).status();
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    Ok(())
+}
 #[cfg(not(windows))] fn close_zcode()->Result<()>{Ok(())}
-#[cfg(windows)] fn zcode_executable()->Option<String>{ let out=Command::new("powershell.exe").args(["-NoProfile","-NonInteractive","-Command","Get-Process -Name ZCode -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1 -ExpandProperty Path"]).output().ok()?;let path=String::from_utf8_lossy(&out.stdout).trim().to_string();(!path.is_empty()).then_some(path) }
+#[cfg(windows)]
+fn hidden_command(name: &str) -> Command {
+    use std::os::windows::process::CommandExt;
+    let mut command = Command::new(name);
+    command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    command
+}
+
+#[cfg(windows)]
+fn zcode_executable() -> Option<String> {
+    let out = hidden_command("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", r#"
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new()
+Get-Process -Name ZCode -ErrorAction SilentlyContinue |
+  Where-Object { $_.MainWindowHandle -ne 0 } |
+  Select-Object -First 1 -ExpandProperty Path
+"#]).output().ok()?;
+    let path = String::from_utf8(out.stdout).ok()?.trim().to_owned();
+    (!path.is_empty()).then_some(path)
+}
 #[cfg(not(windows))] fn zcode_executable()->Option<String>{None}
-#[cfg(windows)] fn start_zcode(path:Option<&str>)->Result<()>{if let Some(path)=path.filter(|p|!p.trim().is_empty()){Command::new(path).spawn()?;}else{Command::new("cmd").args(["/c","start","","ZCode"]).spawn()?;}Ok(())}
+#[cfg(windows)]
+fn start_zcode(path: Option<&str>) -> Result<()> {
+    if let Some(path) = path.filter(|p| !p.trim().is_empty()) {
+        Command::new(path).spawn()?;
+    } else {
+        hidden_command("cmd").args(["/c", "start", "", "ZCode"]).spawn()?;
+    }
+    Ok(())
+}
 #[cfg(not(windows))] fn start_zcode(_:Option<&str>)->Result<()>{Ok(())}
 
 // ── Z.ai plan + token balances ───────────────────────────────────────────────

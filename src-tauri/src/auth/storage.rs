@@ -1,7 +1,7 @@
 //! Account storage module - manages reading and writing accounts.json
 
-use std::fs;
-use std::path::PathBuf;
+use std::fs::{self, File, OpenOptions};
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use anyhow::{Context, Result};
@@ -41,46 +41,57 @@ pub fn get_accounts_file() -> Result<PathBuf> {
 /// Load the accounts store from disk
 pub fn load_accounts() -> Result<AccountsStore> {
     let path = get_accounts_file()?;
-
-    if !path.exists() {
-        // A missing store is normally a first run. But if a .bak is sitting next
-        // to it, the file was lost rather than never created — recover instead
-        // of silently handing back an empty store the next save would cement.
-        let backup_path = path.with_extension("json.bak");
-        if backup_path.exists() {
-            println!("[Storage] accounts.json missing, restoring from accounts.json.bak");
-            fs::copy(&backup_path, &path).with_context(|| {
-                format!("Failed to restore accounts file from {}", backup_path.display())
-            })?;
-        } else {
-            return Ok(AccountsStore::default());
-        }
+    if let Some(store) = read_accounts(&path, false)? {
+        return Ok(store);
     }
+    let _lock = lock_account_file(&path)?;
+    read_accounts(&path, true)?.context("Account store recovery did not return data")
+}
 
-    let content = fs::read_to_string(&path)
-        .with_context(|| format!("Failed to read accounts file: {}", path.display()))?;
+/// Healthy reads use the atomic target directly. A fallback can write to disk only
+/// after acquiring the same per-directory lock as mutating transactions.
+fn read_accounts(path: &Path, recover: bool) -> Result<Option<AccountsStore>> {
+    let content = match fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let backup_path = path.with_extension("json.bak");
+            let backup = match fs::read_to_string(&backup_path) {
+                Ok(backup) => backup,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Some(AccountsStore::default())),
+                Err(error) => return Err(error).with_context(|| format!("Failed to read {}", backup_path.display())),
+            };
+            if !recover {
+                return Ok(None);
+            }
+            let mut store = super::credential_storage::decode(backup.as_bytes())
+                .with_context(|| format!("Failed to restore accounts from {}", backup_path.display()))?;
+            migrate_store(&mut store);
+            let protected = super::credential_storage::encode(&store)?;
+            replace_private_file(path, &protected)?;
+            return Ok(Some(store));
+        }
+        Err(error) => return Err(error).with_context(|| format!("Failed to read accounts file: {}", path.display())),
+    };
 
-    let mut store: AccountsStore = match serde_json::from_str::<AccountsStore>(&content) {
-        Ok(store) => super::credential_storage::decode_store(store)?,
+    let mut store: AccountsStore = match super::credential_storage::decode(content.as_bytes()) {
+        Ok(store) => store,
         Err(parse_error) => {
             if let Some(repaired) = repair_known_trailing_json_corruption(&content) {
+                if !recover {
+                    return Ok(None);
+                }
                 let backup_path = path.with_file_name(format!(
                     "accounts.json.broken-{}",
                     Utc::now().format("%Y%m%d-%H%M%S")
                 ));
-                fs::write(&backup_path, &content).with_context(|| {
-                    format!(
-                        "Failed to backup broken accounts file: {}",
-                        backup_path.display()
-                    )
-                })?;
                 let store = super::credential_storage::decode(repaired.as_bytes()).with_context(|| {
-                    format!(
-                        "Failed to parse repaired accounts file after backing up {}",
-                        backup_path.display()
-                    )
+                    format!("Failed to parse repaired accounts file: {}", path.display())
                 })?;
-                fs::write(&path, super::credential_storage::encode(&store)?).with_context(|| {
+                let protected = super::credential_storage::encode(&store)?;
+                replace_private_file(&backup_path, &protected).with_context(|| {
+                    format!("Failed to back up repaired accounts file: {}", backup_path.display())
+                })?;
+                replace_private_file(path, &protected).with_context(|| {
                     format!("Failed to write repaired accounts file: {}", path.display())
                 })?;
                 store
@@ -93,10 +104,9 @@ pub fn load_accounts() -> Result<AccountsStore> {
 
     migrate_store(&mut store);
 
-    Ok(store)
+    Ok(Some(store))
 }
 
-#[cfg(windows)]
 pub(crate) fn migrate_local_sign_in_fields() -> Result<()> {
     with_store(|_| {
         let path = get_accounts_file()?;
@@ -107,8 +117,7 @@ pub(crate) fn migrate_local_sign_in_fields() -> Result<()> {
 }
 
 /// Save the accounts store to disk
-pub fn save_accounts(store: &AccountsStore) -> Result<()> {
-    let path = get_accounts_file()?;
+fn save_accounts(path: &Path, store: &AccountsStore) -> Result<()> {
     let mut normalized = store.clone();
     migrate_store(&mut normalized);
 
@@ -121,58 +130,19 @@ pub fn save_accounts(store: &AccountsStore) -> Result<()> {
     let content =
         super::credential_storage::encode(&normalized).context("Failed to serialize accounts store")?;
 
-    let temp_path = path.with_file_name(format!(
-        ".accounts.json.tmp-{}",
-        Utc::now()
-            .timestamp_nanos_opt()
-            .unwrap_or_else(|| Utc::now().timestamp_micros() * 1_000)
-    ));
-
-    fs::write(&temp_path, content).with_context(|| {
-        format!(
-            "Failed to write temporary accounts file: {}",
-            temp_path.display()
-        )
-    })?;
-
-    // Keep the outgoing file as .bak before it is replaced. This store holds
-    // credentials that cannot be re-derived from anything else on the machine,
-    // so one generation of history is cheap insurance.
+    // Keep one recoverable generation, without copying a legacy plaintext store verbatim.
     if path.exists() {
-        let previous = fs::read(&path)?;
-        if let Ok(previous) = super::credential_storage::decode(&previous) {
-            let backup = tempfile::NamedTempFile::new_in(path.parent().context("Missing accounts directory")?)?;
-            fs::write(backup.path(), super::credential_storage::encode(&previous)?)?;
-            backup.persist(path.with_extension("json.bak"))?;
+        let previous = fs::read(path)?;
+        let protected = super::credential_storage::is_protected(&previous);
+        let backup_path = path.with_extension("json.bak");
+        if protected {
+            replace_private_file(&backup_path, &previous)?;
+        } else if let Ok(previous) = super::credential_storage::decode(&previous) {
+            replace_private_file(&backup_path, &super::credential_storage::encode(&previous)?)?;
         }
     }
-
-    // Rename straight over the destination. There used to be a remove_file here
-    // first, which opened a window where the real file was already gone and the
-    // replacement not yet in place: anything that interrupted the process in
-    // between (a kill, a crash, an antivirus grabbing the temp file) destroyed
-    // the store outright. std::fs::rename replaces an existing file on Windows
-    // as well as on Unix, so the removal was never needed.
-    fs::rename(&temp_path, &path).with_context(|| {
-        format!(
-            "Failed to move temporary accounts file {} to {}",
-            temp_path.display(),
-            path.display()
-        )
-    })?;
-
-    // Set restrictive permissions on Unix
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let perms = fs::Permissions::from_mode(0o600);
-        fs::set_permissions(&path, perms)?;
-    }
-
-    // Sweep any orphaned temp files from earlier crashes / killed processes. The
-    // write→rename above is interrupted often during dev restarts, and a failed
-    // rename (AV lock) also leaves one behind, so without this they pile up.
-    sweep_stale_temp_files(&path, ".accounts.json.tmp-");
+    replace_private_file(path, &content)?;
+    sweep_stale_temp_files(path, ".accounts.json.tmp-");
 
     Ok(())
 }
@@ -220,17 +190,28 @@ fn store_lock() -> &'static Mutex<()> {
     STORE_LOCK.get_or_init(|| Mutex::new(()))
 }
 
+fn lock_account_file(path: &Path) -> Result<File> {
+    let directory = path.parent().context("Missing account store directory")?;
+    fs::create_dir_all(directory)?;
+    let lock = OpenOptions::new().create(true).truncate(false).read(true).write(true)
+        .open(directory.join(".accounts.lock"))?;
+    lock.lock().context("Could not lock the account store")?;
+    Ok(lock)
+}
+
 /// Atomically read, mutate, and (only when `changed` is true) persist the store.
 /// The closure receives the loaded store and returns `(value, changed)`. The
-/// whole load→mutate→save sequence runs under [`store_lock`], so concurrent
-/// callers can never lose each other's writes.
+/// whole load→mutate→save sequence runs under a local and an OS file lock,
+/// including when the desktop and local web server share the directory.
 pub(crate) fn with_store<T>(
     f: impl FnOnce(&mut AccountsStore) -> Result<(T, bool)>,
 ) -> Result<T> {
     // Recover a poisoned lock: the protected data lives on disk, not in the
     // guard, so a panic in another holder doesn't corrupt our in-memory view.
     let _guard = store_lock().lock().unwrap_or_else(|poison| poison.into_inner());
-    let mut store = load_accounts()?;
+    let path = get_accounts_file()?;
+    let _file = lock_account_file(&path)?;
+    let mut store = read_accounts(&path, true)?.context("Account store recovery did not return data")?;
     let bindings = crate::backups::bindings(&store);
     let (value, changed) = f(&mut store)?;
     if changed {
@@ -238,7 +219,7 @@ pub(crate) fn with_store<T>(
             crate::backups::checkpoint(&store, "automatic")
                 .context("Не удалось создать резервную копию привязок")?;
         }
-        save_accounts(&store)?;
+        save_accounts(&path, &store)?;
     }
     Ok(value)
 }
@@ -271,9 +252,33 @@ fn migrate_store(store: &mut AccountsStore) {
     }
 }
 
+/// Replace a file without a gap between the old and new contents.
+pub(crate) fn replace_private_file(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let mut temporary = tempfile::NamedTempFile::new_in(path.parent().context("Missing parent directory")?)?;
+    temporary.write_all(bytes)?;
+    temporary.as_file().sync_all()?;
+    temporary.persist(path).with_context(|| format!("Failed to replace {}", path.display()))?;
+    Ok(())
+}
+
 /// Add a new account to the store
 pub fn add_account(account: StoredAccount) -> Result<StoredAccount> {
+    add_account_checked(account, false)
+}
+
+pub(crate) fn add_account_checked(account: StoredAccount, check_claude_tokens: bool) -> Result<StoredAccount> {
     with_store(|store| {
+        if check_claude_tokens {
+            if let AuthData::ClaudeOAuth { refresh_token, access_token, .. } = &account.auth_data {
+                if let Some(existing) = store.accounts.iter().find(|other| {
+                    matches!(&other.auth_data, AuthData::ClaudeOAuth { refresh_token: refresh, access_token: access, .. }
+                        if refresh == refresh_token || access == access_token)
+                }) {
+                    anyhow::bail!("This Claude account is already added as '{}'", existing.name);
+                }
+            }
+        }
         // Check for duplicate names within the same provider
         if store
             .accounts
@@ -540,6 +545,23 @@ pub fn update_account_claude_tokens(
 
 /// Persist confirmed sign-in failures separately from the last successful quota fetch.
 pub fn update_account_usage_cache(observed: &StoredAccount, usage: &UsageInfo) -> Result<()> {
+    with_store(|store| Ok(((), persist_usage_snapshot(store, observed, usage))))
+}
+
+pub(crate) fn update_usage_batch(observed: &[StoredAccount], usage: &[UsageInfo]) -> Result<()> {
+    let accounts: std::collections::HashMap<_, _> = observed.iter().map(|account| (&account.id, account)).collect();
+    with_store(|store| {
+        let mut changed = false;
+        for result in usage {
+            if let Some(account) = accounts.get(&result.account_id) {
+                changed |= persist_usage_snapshot(store, account, result);
+            }
+        }
+        Ok(((), changed))
+    })
+}
+
+fn persist_usage_snapshot(store: &mut AccountsStore, observed: &StoredAccount, usage: &UsageInfo) -> bool {
     let issue = match usage.error_kind.as_deref() {
         Some(kind @ ("auth_revoked" | "auth_expired" | "unreachable" | "forbidden")) => Some(kind),
         _ if usage.from_cache == Some(true) && usage.error.is_none() => Some("stale"),
@@ -547,19 +569,13 @@ pub fn update_account_usage_cache(observed: &StoredAccount, usage: &UsageInfo) -
     }.filter(|_| matches!(observed.auth_data, AuthData::ChatGPT { .. }));
     let fresh = usage.error.is_none() && usage.from_cache != Some(true) && usage.rate_limited != Some(true);
     if issue.is_none() && !fresh {
-        return Ok(());
+        return false;
     }
-
-    with_store(|store| {
-        let Some(account) = store.accounts.iter_mut().find(|a| a.id == observed.id) else {
-            return Ok(((), false));
-        };
-        // A reply about the previous session must not overwrite the new session's status.
-        if account.auth_data != observed.auth_data {
-            return Ok(((), false));
-        }
-        Ok(((), apply_usage_snapshot(account, usage, issue, fresh)))
-    })
+    let Some(account) = store.accounts.iter_mut().find(|a| a.id == observed.id) else {
+        return false;
+    };
+    // A reply about the previous session must not overwrite the new session's status.
+    account.auth_data == observed.auth_data && apply_usage_snapshot(account, usage, issue, fresh)
 }
 
 fn apply_usage_snapshot(account: &mut StoredAccount, usage: &UsageInfo, issue: Option<&str>, fresh: bool) -> bool {
@@ -577,6 +593,9 @@ fn apply_usage_snapshot(account: &mut StoredAccount, usage: &UsageInfo, issue: O
         return false;
     }
     account.extra.remove(key);
+    if let Some(plan) = usage.plan_type.as_ref().filter(|plan| !plan.is_empty()) {
+        account.plan_type = Some(plan.clone());
+    }
     account.cached_usage = Some(usage.clone());
     account.cached_usage_updated_at = Some(Utc::now());
     true
@@ -690,8 +709,44 @@ pub fn set_masked_account_ids(ids: Vec<String>) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_usage_snapshot, sweep_stale_temp_files, StoredAccount, UsageInfo};
+    use super::{apply_usage_snapshot, lock_account_file, sweep_stale_temp_files, StoredAccount, UsageInfo};
     use std::fs;
+
+    // Independent handles model the desktop and web server opening the same store.
+    #[test]
+    fn store_file_lock_excludes_independent_writers() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("accounts.json");
+        let owner = lock_account_file(&path)?;
+        let second = fs::OpenOptions::new().read(true).write(true)
+            .open(directory.path().join(".accounts.lock"))?;
+        assert!(matches!(second.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+        drop(owner);
+        second.try_lock()?;
+        Ok(())
+    }
+
+    // Verifies that recovery reads the backup without exposing its credentials in plaintext.
+    #[cfg(windows)]
+    #[test]
+    fn recover_missing_store_atomically_from_legacy_backup() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("accounts.json");
+        let store = super::AccountsStore {
+            accounts: vec![StoredAccount::new_api_key("Example".into(), "fixture-credential".into())],
+            ..Default::default()
+        };
+        fs::write(path.with_extension("json.bak"), serde_json::to_vec(&store)?)?;
+        assert!(super::read_accounts(&path, false)?.is_none());
+        assert!(!path.exists());
+        let _lock = lock_account_file(&path)?;
+        let recovered = super::read_accounts(&path, true)?.unwrap();
+        assert_eq!(recovered.accounts[0].id, store.accounts[0].id);
+        let bytes = fs::read(&path)?;
+        assert!(super::super::credential_storage::is_protected(&bytes));
+        assert!(!String::from_utf8_lossy(&bytes).contains("fixture-credential"));
+        Ok(())
+    }
 
     #[test]
     fn sign_in_status_survives_reload_without_replacing_last_good_usage() {

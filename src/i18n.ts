@@ -248,6 +248,7 @@ export const translations = {
       installing: "Installing update — confirm the system prompt if one appears",
       ready: "Update ready",
       restartHint: "Restart the app to apply the new build.",
+      restartFailed: "Could not restart. Try again or reopen the app manually.",
       restart: "Restart",
       later: "Later",
       failed: "Update failed",
@@ -498,6 +499,7 @@ export const translations = {
       installing: "Устанавливаю обновление — подтверди системный запрос, если появится",
       ready: "Обновление готово",
       restartHint: "Перезапусти приложение, чтобы применить новую версию.",
+      restartFailed: "Не удалось перезапустить. Попробуй ещё раз или открой приложение заново вручную.",
       restart: "Перезапустить",
       later: "Позже",
       failed: "Обновление не удалось",
@@ -520,4 +522,8 @@ export function getSystemTheme(): ThemeMode {
 
 export function getDateLocale(locale: Locale) {
   return locale === "ru" ? "ru-RU" : "en-US";
+}
+
+export function locale_label(ru: string, en: string, locale: Locale): string {
+  return locale === "ru" ? ru : en;
 }

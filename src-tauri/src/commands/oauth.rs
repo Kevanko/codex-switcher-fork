@@ -28,7 +28,7 @@ static PENDING_OAUTH: Mutex<Option<PendingOAuth>> = Mutex::new(None);
 static CURRENT_CANCEL: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
 
 fn cancel_current_flow() {
-    if let Some(flag) = CURRENT_CANCEL.lock().unwrap().take() {
+    if let Some(flag) = CURRENT_CANCEL.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
         flag.store(true, Ordering::Relaxed);
     }
 }
@@ -38,7 +38,7 @@ fn cancel_current_flow() {
 pub async fn start_login(account_name: String) -> Result<OAuthLoginInfo, String> {
     // Cancel any previous pending flow so it does not keep the callback port occupied.
     if let Some(previous) = {
-        let mut pending = PENDING_OAUTH.lock().unwrap();
+        let mut pending = PENDING_OAUTH.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         pending.take()
     } {
         previous.cancelled.store(true, Ordering::Relaxed);
@@ -49,11 +49,11 @@ pub async fn start_login(account_name: String) -> Result<OAuthLoginInfo, String>
     let (info, rx, cancelled) = start_oauth_login(account_name)
         .await
         .map_err(|e| e.to_string())?;
-    *CURRENT_CANCEL.lock().unwrap() = Some(cancelled.clone());
+    *CURRENT_CANCEL.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cancelled.clone());
 
     // Store the receiver for later
     {
-        let mut pending = PENDING_OAUTH.lock().unwrap();
+        let mut pending = PENDING_OAUTH.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         *pending = Some(PendingOAuth { rx, cancelled });
     }
 
@@ -64,7 +64,7 @@ pub async fn start_login(account_name: String) -> Result<OAuthLoginInfo, String>
 #[tauri::command]
 pub async fn complete_login() -> Result<AccountInfo, String> {
     let pending = {
-        let mut pending = PENDING_OAUTH.lock().unwrap();
+        let mut pending = PENDING_OAUTH.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         pending
             .take()
             .ok_or_else(|| "No pending OAuth login".to_string())?
@@ -94,7 +94,7 @@ pub async fn complete_login() -> Result<AccountInfo, String> {
 #[tauri::command]
 pub async fn complete_reauth_login(account_id: String) -> Result<AccountInfo, String> {
     let pending = {
-        let mut pending = PENDING_OAUTH.lock().unwrap();
+        let mut pending = PENDING_OAUTH.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         pending
             .take()
             .ok_or_else(|| "No pending OAuth login".to_string())?
@@ -172,18 +172,18 @@ pub async fn complete_reauth_login(account_id: String) -> Result<AccountInfo, St
 /// Cancel flag of the flow started last, so a caller can later cancel exactly
 /// that flow and not a newer one somebody else started meanwhile.
 pub(crate) fn current_flow_flag() -> Option<Arc<AtomicBool>> {
-    CURRENT_CANCEL.lock().unwrap().clone()
+    CURRENT_CANCEL.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
 }
 
 /// Cancel only the flow behind `flag` (no-op once a newer flow replaced it).
 pub(crate) fn cancel_flow(flag: &Arc<AtomicBool>) {
     flag.store(true, Ordering::Relaxed);
-    let mut current = CURRENT_CANCEL.lock().unwrap();
+    let mut current = CURRENT_CANCEL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if current.as_ref().is_some_and(|c| Arc::ptr_eq(c, flag)) {
         *current = None;
     }
     drop(current);
-    let mut pending = PENDING_OAUTH.lock().unwrap();
+    let mut pending = PENDING_OAUTH.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if pending.as_ref().is_some_and(|p| Arc::ptr_eq(&p.cancelled, flag)) {
         *pending = None;
     }
@@ -192,7 +192,7 @@ pub(crate) fn cancel_flow(flag: &Arc<AtomicBool>) {
 /// Cancel a pending OAuth login
 #[tauri::command]
 pub async fn cancel_login() -> Result<(), String> {
-    let mut pending = PENDING_OAUTH.lock().unwrap();
+    let mut pending = PENDING_OAUTH.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(pending_oauth) = pending.take() {
         pending_oauth.cancelled.store(true, Ordering::Relaxed);
     }

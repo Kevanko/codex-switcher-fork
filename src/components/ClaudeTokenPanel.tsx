@@ -1,6 +1,7 @@
+import { ActionDialog, ModalDialog, type DialogAction } from "./ModalDialog";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  KeyRound, Plus, Check, Copy, Trash2, RefreshCcw, AlertTriangle, Loader2, Pencil, X, Power,
+  KeyRound, Plus, Check, Copy, Trash2, AlertTriangle, Loader2, PencilLine, X, Power, Search, Zap,
 } from "lucide-react";
 import { invokeBackend } from "../lib/platform";
 import type { ClaudeTokenAccountInfo } from "../types";
@@ -16,11 +17,12 @@ function daysUntil(iso: string): number {
 
 interface Props {
   language: Lang;
+  backupRevision: number;
   /** Reports the current token list up to the parent (tab badge + stats). */
   onTokensChange?: (tokens: ClaudeTokenAccountInfo[]) => void;
 }
 
-export function ClaudeTokenPanel({ language, onTokensChange }: Props) {
+export function ClaudeTokenPanel({ language, backupRevision, onTokensChange }: Props) {
   const lang = language;
   const [accounts, setAccounts] = useState<ClaudeTokenAccountInfo[]>([]);
   const [loading, setLoading] = useState(true);
@@ -28,6 +30,9 @@ export function ClaudeTokenPanel({ language, onTokensChange }: Props) {
   const [busyId, setBusyId] = useState<string | null>(null);
   const [showCreate, setShowCreate] = useState(false);
   const [showAdd, setShowAdd] = useState(false);
+  const [action, setAction] = useState<DialogAction | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [query, setQuery] = useState("");
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const onTokensRef = useRef(onTokensChange);
   onTokensRef.current = onTokensChange;
@@ -45,7 +50,7 @@ export function ClaudeTokenPanel({ language, onTokensChange }: Props) {
     }
   }, []);
 
-  useEffect(() => { void load(); }, [load]);
+  useEffect(() => { void load(); }, [load, backupRevision]);
 
   const run = useCallback(async (id: string, fn: () => Promise<unknown>) => {
     setBusyId(id);
@@ -63,15 +68,22 @@ export function ClaudeTokenPanel({ language, onTokensChange }: Props) {
   const deactivate = () => run("__off__", () => invokeBackend("deactivate_claude_token"));
 
   const remove = (id: string, name: string) => {
-    if (!window.confirm(L(lang, `Удалить токен-аккаунт «${name}»?`, `Delete token account "${name}"?`))) return;
-    void run(id, () => invokeBackend("delete_claude_token_account", { id }));
+    setAction({
+      title: L(lang, `Удалить токен «${name}»?`, `Delete token “${name}”?`),
+      confirm: L(lang, "Удалить", "Delete"),
+      danger: true,
+      run: () => void run(id, () => invokeBackend("delete_claude_token_account", { id })),
+    });
   };
 
-  const rename = useCallback(async (id: string, current: string) => {
-    const next = window.prompt(L(lang, "Новое имя:", "New name:"), current);
-    if (!next || next.trim() === current) return;
-    await run(id, () => invokeBackend("rename_claude_token_account", { id, name: next.trim() }));
-  }, [lang, run]);
+  const rename = (id: string, current: string) => {
+    setAction({
+      title: L(lang, "Переименовать токен", "Rename token"),
+      confirm: L(lang, "Сохранить", "Save"),
+      field: { label: L(lang, "Имя", "Name"), initial: current },
+      run: (name) => { if (name !== current) void run(id, () => invokeBackend("rename_claude_token_account", { id, name })); },
+    });
+  };
 
   const copyExport = useCallback(async (id: string) => {
     try {
@@ -88,128 +100,140 @@ export function ClaudeTokenPanel({ language, onTokensChange }: Props) {
     }
   }, []);
 
-  const active = accounts.find((a) => a.is_active) || null;
+  const search = query.trim().toLocaleLowerCase();
+  const shown = accounts.filter(({ name, plan_label }) =>
+    [name, plan_label].some((value) => value?.toLocaleLowerCase().includes(search))
+  );
+  const current = shown.find(({ id }) => id === selectedId)
+    ?? shown.find(({ is_active }) => is_active) ?? shown[0];
+  const formatExpiry = (value: string) => new Date(value).toLocaleDateString(lang === "ru" ? "ru-RU" : "en-GB");
+  const addLabel = L(lang, "Добавить токен", "Add token");
 
   return (
-    <div className="token-panel">
-      <div className="token-inner">
-        {/* Header / actions */}
-        <div className="token-head">
-          <h2><KeyRound size={15} /> {L(lang, "Claude CLI — долгоживущие токены", "Claude CLI — long-lived tokens")}</h2>
-          <span style={{ flex: 1 }} />
-          <button type="button" className="chip chip--add" onClick={() => setShowCreate(true)} title="claude setup-token">
-            <Plus size={13} /> {L(lang, "Создать токен", "Create token")}
-          </button>
-          <button type="button" className="chip chip--add" onClick={() => setShowAdd((v) => !v)}>
-            <Plus size={13} /> {L(lang, "Добавить готовый", "Add existing")}
-          </button>
-        </div>
-
-        {/* Active banner + disable */}
-        {active && (
-          <div className="token-banner">
-            <KeyRound size={14} style={{ flexShrink: 0 }} />
-            <span style={{ flex: 1 }}>
-              {L(lang, "Активен токен", "Active token")}: <b>{active.name}</b>{" "}
-              — {L(lang, "Claude CLI использует его вместо обычного входа.", "Claude CLI uses it instead of the regular login.")}
-            </span>
-            <button type="button" className="chip" disabled={busyId === "__off__"} onClick={() => void deactivate()}
-              title={L(lang, "Вернуться к обычным аккаунтам", "Return to regular accounts")}>
-              {busyId === "__off__" ? <Loader2 size={12} className="spin" /> : <Power size={12} />}{" "}
-              {L(lang, "Отключить", "Turn off")}
+    <div className="workbench">
+      <div className="col-list">
+        <div className="list-head">
+          <label className="search">
+            <Search size={14} />
+            <input
+              value={query} onChange={(event) => setQuery(event.target.value)}
+              placeholder={L(lang, "Поиск токенов…", "Search tokens…")}
+              aria-label={L(lang, "Поиск токенов", "Search tokens")}
+            />
+          </label>
+          <div className="filters cli-list-actions">
+            <button type="button" className="btn btn--ghost btn--sm" onClick={() => setShowCreate(true)}>
+              <KeyRound size={14} /> {L(lang, "Создать", "Create")}
+            </button>
+            <button type="button" className="btn btn--primary btn--sm" onClick={() => { setError(null); setShowAdd(true); }}>
+              <Plus size={14} /> {addLabel}
             </button>
           </div>
-        )}
+        </div>
 
-        {showAdd && (
-          <AddExistingForm lang={lang} onClose={() => setShowAdd(false)} onAdded={() => { setShowAdd(false); void load(); }} onError={setError} />
-        )}
-
-        {showCreate && (
-          <CreateTokenModal
-            lang={lang}
-            onClose={() => setShowCreate(false)}
-            onAdded={() => { setShowCreate(false); void load(); }}
-            onError={setError}
-          />
-        )}
-
-        {error && (
-          <div style={{
-            display: "flex", gap: 8, alignItems: "flex-start", padding: "8px 12px",
-            background: "color-mix(in oklab, var(--bad) 10%, transparent)",
-            border: "1px solid color-mix(in oklab, var(--bad) 36%, transparent)", borderRadius: 8,
-            color: "var(--bad)", font: "12px var(--mono)", whiteSpace: "pre-wrap",
-          }}>
-            <AlertTriangle size={14} style={{ flexShrink: 0, marginTop: 1 }} />
-            <span style={{ flex: 1 }}>{error}</span>
-            <button type="button" className="icon-btn icon-btn--xs" onClick={() => setError(null)}><X size={12} /></button>
-          </div>
-        )}
-
-        {/* Rows */}
-        {loading ? (
-          <div className="token-empty"><RefreshCcw size={18} className="spin" /></div>
-        ) : accounts.length === 0 ? (
-          <div className="token-empty">
-            {L(lang, "Нет токен-аккаунтов.", "No token accounts yet.")}<br />
-            {L(lang,
-              "Создай через «claude setup-token» или вставь готовый токен — кнопки выше.",
-              "Create one via “claude setup-token” or paste an existing token — buttons above.")}
-          </div>
-        ) : (
-          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-            {accounts.map((a) => {
-              const days = daysUntil(a.expires_at);
-              const expiring = days <= 30;
-              const expired = days < 0;
-              return (
-                <div key={a.id} className={"token-row" + (a.is_active ? " is-active" : "")}>
-                  <span style={{ width: 8, height: 8, borderRadius: "50%", background: a.is_active ? "var(--ok, #16a34a)" : "var(--text-3)" }} />
-                  <span className="tr-name" title={a.name}>{a.name}</span>
-                  <span className="tr-dim">{a.plan_label || "—"}</span>
-                  <span className="tr-dim" title={a.token_masked}>{a.token_masked}</span>
-                  <span style={{ display: "inline-flex", alignItems: "center", gap: 4, color: expired ? "var(--bad)" : expiring ? "var(--warn, #ca8a04)" : "var(--text-3)" }}
-                    title={new Date(a.expires_at).toLocaleDateString()}>
-                    {(expiring || expired) && <AlertTriangle size={12} />}
-                    {expired ? L(lang, "истёк", "expired") : L(lang, `${days} дн`, `${days}d`)}
-                  </span>
-                  <span className="tr-actions">
-                    {a.is_active ? (
-                      <span style={{ display: "inline-flex", alignItems: "center", gap: 4, color: "var(--ok, #16a34a)", marginRight: 2 }}>
-                        <Check size={13} /> {L(lang, "активен", "active")}
-                      </span>
-                    ) : (
-                      <button type="button" className="chip" disabled={busyId === a.id} onClick={() => void activate(a.id)}>
-                        {busyId === a.id ? <Loader2 size={12} className="spin" /> : L(lang, "Активир.", "Activate")}
-                      </button>
-                    )}
-                    <button type="button" className="icon-btn icon-btn--xs" title={L(lang, "Копировать export", "Copy export")} onClick={() => void copyExport(a.id)}>
-                      {copiedId === a.id ? <Check size={13} /> : <Copy size={13} />}
-                    </button>
-                    <button type="button" className="icon-btn icon-btn--xs" title={L(lang, "Переименовать", "Rename")} onClick={() => void rename(a.id, a.name)}>
-                      <Pencil size={13} />
-                    </button>
-                    <button type="button" className="icon-btn icon-btn--xs" title={L(lang, "Удалить", "Delete")} onClick={() => remove(a.id, a.name)}>
-                      <Trash2 size={13} />
-                    </button>
-                  </span>
-                </div>
-              );
-            })}
-          </div>
-        )}
-
-        <div className="token-hint">
-          {L(lang,
-            "Активный токен подставляется в CLAUDE_CODE_OAUTH_TOKEN. Windows — для новых терминалов автоматически; macOS/Linux — «Копировать export» и вставить в shell.",
-            "The active token is injected into CLAUDE_CODE_OAUTH_TOKEN. Windows: new terminals pick it up automatically; macOS/Linux: use “Copy export” and paste it into your shell.")}
-          <br />
-          {L(lang,
-            "«Отключить» убирает токен и возвращает Claude к обычным аккаунтам (вкладка Claude). ⚠ = токен скоро истечёт.",
-            "“Turn off” removes the token and returns Claude to the regular accounts (Claude tab). ⚠ = token expiring soon.")}
+        <div className="acc-list">
+          {loading && <div className="token-empty"><Loader2 size={18} className="spin" /></div>}
+          {!loading && !shown.length && (
+            <p className="token-empty">{search
+              ? L(lang, "Токены не найдены", "No matching tokens")
+              : L(lang, "Нет токенов Claude CLI", "No Claude CLI tokens")}</p>
+          )}
+          {shown.map((account) => {
+            const days = daysUntil(account.expires_at);
+            return (
+              <button
+                type="button" key={account.id} aria-pressed={current?.id === account.id}
+                className={`acc-row${current?.id === account.id ? " is-selected" : ""}${account.is_active ? " is-active-acc" : ""}`}
+                onClick={() => setSelectedId(account.id)}
+                onKeyDown={(event) => {
+                  if (!["ArrowDown", "ArrowUp"].includes(event.key)) return;
+                  const row = event.currentTarget;
+                  const next = event.key === "ArrowDown" ? row.nextElementSibling : row.previousElementSibling;
+                  if (!(next instanceof HTMLButtonElement)) return;
+                  event.preventDefault();
+                  next.focus();
+                  next.click();
+                }}
+              >
+                <span className="acc-gutter"><span className="st-dot" style={{ background: account.is_active ? "var(--ok)" : "var(--text-3)" }} /></span>
+                <span className="acc-main">
+                  <span className="acc-name">{account.name}</span>
+                  <span className="acc-sub">{account.plan_label || account.token_masked}</span>
+                </span>
+                <span className="acc-right">
+                  {days < 0
+                    ? <span className="acc-fault">{L(lang, "Истёк", "Expired")}</span>
+                    : <span className="acc-win-r" title={formatExpiry(account.expires_at)}>{days} {L(lang, "дн", "d")}</span>}
+                </span>
+              </button>
+            );
+          })}
         </div>
       </div>
+
+      <div className="col-detail">
+        {error && !showAdd && !showCreate && (
+          <div className="inline-alert is-danger cli-error" role="alert">
+            <AlertTriangle size={16} /><span>{error}</span>
+            <button type="button" className="icon-btn icon-btn--sm" aria-label={L(lang, "Закрыть", "Close")} onClick={() => setError(null)}><X size={15} /></button>
+          </div>
+        )}
+        {current ? (
+          <div className="detail">
+            <section className="dcard">
+              <div className="dhead">
+                <div className="dhead-main">
+                  <div className="dhead-eyebrow">{current.is_active ? L(lang, "Активный токен", "Active token") : "Claude CLI"}</div>
+                  <h2 className="dhead-name cli-token-name">{current.name}</h2>
+                  <div className="dhead-email"><KeyRound size={14} /><span>{current.token_masked}</span></div>
+                </div>
+                <div className="dhead-actions">
+                  <button type="button" className={`btn btn--md ${current.is_active ? "btn--ghost" : "btn--primary"}`}
+                    disabled={busyId !== null || (!current.is_active && daysUntil(current.expires_at) < 0)}
+                    onClick={() => void (current.is_active ? deactivate() : activate(current.id))}>
+                    {busyId === current.id || busyId === "__off__"
+                      ? <Loader2 className="spin" size={15} />
+                      : current.is_active ? <Power size={15} /> : <Zap size={15} />}
+                    {current.is_active ? L(lang, "Отключить", "Turn off") : L(lang, "Активировать", "Activate")}
+                  </button>
+                </div>
+              </div>
+
+              <dl className="cli-token-facts">
+                {current.plan_label && <div className="meta-row"><dt className="meta-key">{L(lang, "Тариф", "Plan")}</dt><dd className="meta-val">{current.plan_label}</dd></div>}
+                <div className="meta-row"><dt className="meta-key">{L(lang, "Действует до", "Expires on")}</dt><dd className="meta-val">{formatExpiry(current.expires_at)}</dd></div>
+              </dl>
+              <div className="cli-detail-actions">
+                <button type="button" className="btn btn--ghost btn--md" onClick={() => void copyExport(current.id)}>
+                  {copiedId === current.id ? <Check size={15} /> : <Copy size={15} />}
+                  {copiedId === current.id ? L(lang, "Скопировано", "Copied") : L(lang, "Скопировать команду", "Copy command")}
+                </button>
+                <button type="button" className="icon-btn icon-btn--md" disabled={busyId !== null}
+                  aria-label={L(lang, "Переименовать", "Rename")} onClick={() => void rename(current.id, current.name)}><PencilLine size={15} /></button>
+                <button type="button" className="icon-btn icon-btn--md cli-delete" disabled={busyId !== null}
+                  aria-label={L(lang, "Удалить", "Delete")} onClick={() => remove(current.id, current.name)}><Trash2 size={15} /></button>
+              </div>
+            </section>
+          </div>
+        ) : (
+          <div className="detail-empty"><KeyRound size={22} aria-hidden="true" /></div>
+        )}
+      </div>
+
+      {action && <ActionDialog action={action} cancel={L(lang, "Отмена", "Cancel")} onClose={() => setAction(null)} />}
+      {showAdd && (
+        <ModalDialog label={addLabel} onClose={() => setShowAdd(false)}>
+          <div className="config-header"><h2>{addLabel}</h2></div>
+          <div className="config-body">
+            {error && <div className="inline-alert is-danger" role="alert">{error}</div>}
+            <AddExistingForm bare lang={lang} onClose={() => setShowAdd(false)} onAdded={() => { setShowAdd(false); void load(); }} onError={setError} />
+          </div>
+        </ModalDialog>
+      )}
+      {showCreate && (
+        <CreateTokenModal lang={lang} onClose={() => setShowCreate(false)}
+          onAdded={() => { setShowCreate(false); void load(); }} onError={setError} />
+      )}
     </div>
   );
 }
@@ -299,8 +323,7 @@ function CreateTokenModal({
   };
 
   return (
-    <div className="config-overlay" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
-      <div className="config-panel fade-up" onMouseDown={(e) => e.stopPropagation()}>
+    <ModalDialog label={L(lang, "Создать токен Claude CLI", "Create a Claude CLI token")} onClose={onClose}>
         <div className="config-header">
           <div>
             <h2>{L(lang, "Создать токен Claude CLI", "Create a Claude CLI token")}</h2>
@@ -329,7 +352,6 @@ function CreateTokenModal({
           </ol>
           <AddExistingForm lang={lang} bare onClose={onClose} onAdded={onAdded} onError={onError} />
         </div>
-      </div>
-    </div>
+    </ModalDialog>
   );
 }

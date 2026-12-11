@@ -1,8 +1,10 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import type { Update } from "@tauri-apps/plugin-updater";
 import { ArrowUpCircle, Download, Loader2, RefreshCcw, X } from "lucide-react";
 import { isTauriRuntime } from "../lib/platform";
 import { translations, type Locale } from "../i18n";
+import { dismissAfterFade } from "./ModalDialog";
 
 type UpdateStatus =
   | { kind: "idle" }
@@ -19,20 +21,31 @@ function formatBytes(bytes: number) {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-export function UpdateChecker({ locale = "en" }: { locale?: Locale }) {
+export function UpdateChecker({ locale = "en", outlet }: { locale?: Locale; outlet?: HTMLElement | null }) {
   const [status, setStatus] = useState<UpdateStatus>({ kind: "idle" });
   const [dismissed, setDismissed] = useState(false);
   const [installing, setInstalling] = useState(false);
+  const [restarting, setRestarting] = useState(false);
+  const [restartError, setRestartError] = useState(false);
   const t = translations[locale].update;
+  const operation = useRef<"checking" | "installing" | "ready" | null>(null);
+  const availableUpdate = useRef<Update | null>(null);
+  const toast = useRef<HTMLDivElement>(null);
+  const dismiss = () => dismissAfterFade(toast.current, () => setDismissed(true));
 
   const checkForUpdate = useCallback(async () => {
-    if (!isTauriRuntime()) return;
+    if (!isTauriRuntime() || operation.current) return;
+    operation.current = "checking";
+    const previous = availableUpdate.current;
+    availableUpdate.current = null;
+    if (previous) void previous.close().catch(() => {});
 
     try {
       setStatus({ kind: "checking" });
       setDismissed(false);
       const { check } = await import("@tauri-apps/plugin-updater");
       const update = await check();
+      availableUpdate.current = update;
       setStatus(update ? { kind: "available", update } : { kind: "idle" });
     } catch (err) {
       console.error("Update check failed:", err);
@@ -50,6 +63,8 @@ export function UpdateChecker({ locale = "en" }: { locale?: Locale }) {
       } else {
         setStatus({ kind: "idle" });
       }
+    } finally {
+      operation.current = null;
     }
   }, []);
 
@@ -63,15 +78,17 @@ export function UpdateChecker({ locale = "en" }: { locale?: Locale }) {
   }, [checkForUpdate]);
 
   const handleDownloadAndInstall = async () => {
-    if (status.kind !== "available" || installing) return;
+    if (!isTauriRuntime() || status.kind !== "available" || operation.current) return;
+    const { update } = status;
+    availableUpdate.current = null;
 
     try {
-      if (!isTauriRuntime()) return;
+      operation.current = "installing";
       setInstalling(true);
       let downloaded = 0;
       let total: number | null = null;
 
-      await status.update.downloadAndInstall((event) => {
+      await update.downloadAndInstall((event) => {
         switch (event.event) {
           case "Started":
             total = event.data.contentLength ?? null;
@@ -88,44 +105,51 @@ export function UpdateChecker({ locale = "en" }: { locale?: Locale }) {
             break;
         }
       });
+      operation.current = "ready";
       setStatus({ kind: "ready" });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       console.error("Update install failed:", err);
       setStatus({ kind: "error", message });
     } finally {
+      void update.close().catch(() => {});
+      if (operation.current !== "ready") operation.current = null;
       setInstalling(false);
     }
   };
 
   const handleRelaunch = async () => {
+    if (!isTauriRuntime() || status.kind !== "ready" || restarting) return;
+    setRestarting(true);
+    setRestartError(false);
     try {
-      if (!isTauriRuntime()) return;
       const { relaunch } = await import("@tauri-apps/plugin-process");
       await relaunch();
     } catch (err) {
       console.error("Relaunch failed:", err);
+      setRestartError(true);
+    } finally {
+      setRestarting(false);
     }
   };
 
   if (!isTauriRuntime()) return null;
-  if (status.kind === "idle" || status.kind === "checking" || dismissed) return null;
+  if (status.kind === "idle" || status.kind === "checking" || (dismissed && status.kind !== "ready")) return null;
 
-  return (
-    <div className="app-toast-stack update-toast-stack" aria-live="polite">
-      <div className="app-toast update-toast fade-up">
+  const notification = (
+    <div ref={toast} className="app-toast update-toast fade-up">
         {status.kind === "available" && (
           <>
             <ArrowUpCircle size={18} />
             <div style={{ flex: 1, minWidth: 0 }}>
               <div style={{ fontWeight: 600 }}>{t.available}: v{status.update.version}</div>
               {status.update.body && (
-                <div style={{ color: "var(--text-3)", fontSize: "0.84rem" }}>
+                <div className="update-toast-detail">
                   {status.update.body}
                 </div>
               )}
             </div>
-            <button type="button" className="ui-action-button is-ghost" onClick={() => setDismissed(true)}>
+            <button type="button" className="ui-action-button is-ghost" onClick={dismiss}>
               {t.later}
             </button>
             <button
@@ -145,7 +169,7 @@ export function UpdateChecker({ locale = "en" }: { locale?: Locale }) {
             <Download size={18} />
             <div style={{ flex: 1, minWidth: 0 }}>
               <div style={{ fontWeight: 600 }}>{t.downloading}</div>
-              <div style={{ color: "var(--text-3)", fontSize: "0.84rem" }}>
+              <div className="update-toast-detail">
                 {formatBytes(status.downloaded)}
                 {status.total ? ` / ${formatBytes(status.total)}` : ""}
               </div>
@@ -153,10 +177,7 @@ export function UpdateChecker({ locale = "en" }: { locale?: Locale }) {
                 <div
                   className="usage-fill is-accent"
                   style={{
-                    width:
-                      status.total && status.total > 0
-                        ? `${Math.min(100, (status.downloaded / status.total) * 100)}%`
-                        : "50%",
+                    transform: `scaleX(${status.total && status.total > 0 ? Math.min(1, status.downloaded / status.total) : 0.5})`,
                   }}
                 />
               </div>
@@ -171,19 +192,26 @@ export function UpdateChecker({ locale = "en" }: { locale?: Locale }) {
           </>
         )}
 
-        {status.kind === "ready" && (
+        {status.kind === "ready" && dismissed && (
+          <button type="button" className="btn btn--ghost btn--sm" onClick={() => setDismissed(false)}>
+            <RefreshCcw size={14} /> {t.ready}
+          </button>
+        )}
+
+        {status.kind === "ready" && !dismissed && (
           <>
             <RefreshCcw size={18} />
             <div style={{ flex: 1, minWidth: 0 }}>
               <div style={{ fontWeight: 600 }}>{t.ready}</div>
-              <div style={{ color: "var(--text-3)", fontSize: "0.84rem" }}>
+              <div className="update-toast-detail">
                 {t.restartHint}
               </div>
+              {restartError && <div role="alert" className="update-toast-detail">{t.restartFailed}</div>}
             </div>
-            <button type="button" className="ui-action-button is-ghost" onClick={() => setDismissed(true)}>
+            <button type="button" className="ui-action-button is-ghost" onClick={dismiss}>
               {t.later}
             </button>
-            <button type="button" className="ui-action-button is-primary" onClick={handleRelaunch}>
+            <button type="button" className="ui-action-button is-primary" onClick={handleRelaunch} disabled={restarting}>
               {t.restart}
             </button>
           </>
@@ -198,12 +226,12 @@ export function UpdateChecker({ locale = "en" }: { locale?: Locale }) {
                 {status.message}
               </div>
             </div>
-            <button type="button" className="ui-action-button is-ghost" onClick={() => setDismissed(true)}>
+            <button type="button" className="ui-action-button is-ghost" onClick={dismiss}>
               {t.dismiss}
             </button>
           </>
         )}
-      </div>
     </div>
   );
+  return outlet ? createPortal(notification, outlet) : notification;
 }

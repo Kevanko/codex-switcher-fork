@@ -84,46 +84,7 @@ pub fn write_claude_session(credentials: Option<&ClaudeCredentialsFile>) -> Resu
 
     let content = serde_json::to_string_pretty(&serde_json::Value::Object(map))
         .context("Failed to serialize Claude credentials")?;
-    let temp_path = claude_home.join(format!(
-        ".credentials.json.tmp-{}",
-        Utc::now()
-            .timestamp_nanos_opt()
-            .unwrap_or_else(|| Utc::now().timestamp_micros() * 1_000)
-    ));
-
-    fs::write(&temp_path, content).with_context(|| {
-        format!(
-            "Failed to write temporary Claude credentials: {}",
-            temp_path.display()
-        )
-    })?;
-    if credentials_path.exists() {
-        fs::remove_file(&credentials_path).with_context(|| {
-            format!(
-                "Failed to replace Claude credentials: {}",
-                credentials_path.display()
-            )
-        })?;
-    }
-    fs::rename(&temp_path, &credentials_path).with_context(|| {
-        format!(
-            "Failed to move temporary Claude credentials {} to {}",
-            temp_path.display(),
-            credentials_path.display()
-        )
-    })?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let perms = fs::Permissions::from_mode(0o600);
-        fs::set_permissions(&credentials_path, perms)?;
-    }
-
-    // Same orphan sweep as save_accounts: a killed process or failed rename can
-    // leave `.credentials.json.tmp-*` behind.
-    crate::auth::storage::sweep_stale_temp_files(&credentials_path, ".credentials.json.tmp-");
-    Ok(())
+    super::storage::replace_private_file(&credentials_path, content.as_bytes())
 }
 
 /// The credentials file with our session swapped in (or removed for `None`).
@@ -241,18 +202,7 @@ pub fn switch_to_account(account: &StoredAccount) -> Result<()> {
     let content =
         serde_json::to_string_pretty(&auth_json).context("Failed to serialize auth.json")?;
 
-    fs::write(&auth_path, content)
-        .with_context(|| format!("Failed to write auth.json: {}", auth_path.display()))?;
-
-    // Set restrictive permissions on Unix
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let perms = fs::Permissions::from_mode(0o600);
-        fs::set_permissions(&auth_path, perms)?;
-    }
-
-    Ok(())
+    super::storage::replace_private_file(&auth_path, content.as_bytes())
 }
 
 /// Switch Claude Code to a specific account by writing ~/.claude/.credentials.json.
@@ -343,7 +293,7 @@ pub fn import_from_auth_json_contents(
     account_name: String,
 ) -> Result<StoredAccount> {
     let auth: AuthDotJson =
-        serde_json::from_str(&content).context("Failed to parse auth.json contents")?;
+        serde_json::from_str(content.trim_start_matches('\u{feff}')).context("Failed to parse auth.json contents")?;
 
     // Determine auth mode and create account
     if let Some(api_key) = auth.openai_api_key {
@@ -417,7 +367,7 @@ pub fn read_current_auth() -> Result<Option<AuthDotJson>> {
     let content = fs::read_to_string(&path)
         .with_context(|| format!("Failed to read auth.json: {}", path.display()))?;
 
-    let auth: AuthDotJson = serde_json::from_str(&content)
+    let auth: AuthDotJson = serde_json::from_str(content.trim_start_matches('\u{feff}'))
         .with_context(|| format!("Failed to parse auth.json: {}", path.display()))?;
 
     Ok(Some(auth))

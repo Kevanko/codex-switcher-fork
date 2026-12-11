@@ -42,30 +42,26 @@ pub async fn ensure_chatgpt_tokens_fresh(account: &StoredAccount) -> Result<Stor
     match &account.auth_data {
         AuthData::ApiKey { .. } | AuthData::ClaudeOAuth { .. } => Ok(account.clone()),
         AuthData::ChatGPT { .. } => {
-            let store = load_accounts()?;
-            let is_active = store.active_account_id.as_deref() == Some(account.id.as_str());
-            if !is_active {
-                // Parked account: never touch its token chain. Return it frozen.
-                return Ok(account.clone());
-            }
-
-            // Active: prefer whatever the Codex CLI wrote; refresh once only if
-            // that token is actually expired (switching into a long-parked
-            // account leaves its access token stale and unusable otherwise).
-            let _ = crate::auth::storage::sync_codex_tokens_from_file(&account.id);
-            let synced = load_accounts()?
-                .accounts
-                .into_iter()
-                .find(|a| a.id == account.id)
-                .unwrap_or_else(|| account.clone());
+            let original = account.clone();
+            let synced = tokio::task::spawn_blocking(move || -> Result<Option<StoredAccount>> {
+                let store = load_accounts()?;
+                if store.active_account_id.as_deref() != Some(original.id.as_str()) {
+                    return Ok(None);
+                }
+                let _ = crate::auth::storage::sync_codex_tokens_from_file(&original.id);
+                Ok(Some(load_accounts()?.accounts.into_iter()
+                    .find(|a| a.id == original.id).unwrap_or(original)))
+            }).await??;
+            let Some(synced) = synced else { return Ok(account.clone()) };
             match &synced.auth_data {
                 AuthData::ChatGPT { access_token, .. } if chatgpt_token_expired(access_token) => {
                     // A running Codex holds this refresh token in memory and rotates it
                     // itself; rotating it here would leave Codex with a spent token
                     // (refresh_token_invalidated). Only a stopped Codex leaves it to us.
-                    let codex_running = crate::commands::process::snapshot_restart_target()
-                        .map(|(pids, _)| !pids.is_empty())
-                        .unwrap_or(true);
+                    let codex_running = tokio::task::spawn_blocking(|| {
+                        crate::commands::process::snapshot_restart_target()
+                            .map(|(pids, _)| !pids.is_empty()).unwrap_or(true)
+                    }).await?;
                     if codex_running {
                         return Ok(synced);
                     }
@@ -91,14 +87,13 @@ pub(crate) static REFRESH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::con
 
 /// Force-refresh ChatGPT OAuth tokens for an account.
 pub async fn refresh_chatgpt_tokens(account: &StoredAccount) -> Result<StoredAccount> {
-    let _guard = REFRESH_LOCK.lock().await;
+    let guard = REFRESH_LOCK.lock().await;
     // Re-read under the lock: whoever held it before may already have rotated
     // this session, and the caller's copy then carries a spent refresh token.
-    let latest = load_accounts()?
-        .accounts
-        .into_iter()
-        .find(|a| a.id == account.id)
-        .unwrap_or_else(|| account.clone());
+    let original = account.clone();
+    let latest = tokio::task::spawn_blocking(move || -> Result<StoredAccount> {
+        Ok(load_accounts()?.accounts.into_iter().find(|a| a.id == original.id).unwrap_or(original))
+    }).await??;
     if let (
         AuthData::ChatGPT { refresh_token: theirs, .. },
         AuthData::ChatGPT { refresh_token: ours, access_token, .. },
@@ -133,33 +128,21 @@ pub async fn refresh_chatgpt_tokens(account: &StoredAccount) -> Result<StoredAcc
     let claims = parse_chatgpt_id_token_claims(&next_id_token);
     let next_account_id = claims.account_id.or(current_account_id);
 
-    let is_active = load_accounts()?.active_account_id.as_deref() == Some(account.id.as_str());
-
-    let updated = update_account_chatgpt_tokens(
-        &account.id,
-        next_id_token,
-        refreshed.access_token,
-        next_refresh_token,
-        next_account_id,
-        claims.email,
-        claims.plan_type,
-        claims.subscription_expires_at,
-    )?;
-
-    // Keep ~/.codex/auth.json in sync when this is the active account.
-    if is_active {
-        // Re-check right before writing: a switch may have happened during the POST,
-        // and writing this account back would undo it.
-        let still_active = load_accounts()?.active_account_id.as_deref() == Some(account.id.as_str());
-        if still_active {
+    let account_id = account.id.clone();
+    let name = account.name.clone();
+    tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        let updated = update_account_chatgpt_tokens(
+            &account_id, next_id_token, refreshed.access_token, next_refresh_token, next_account_id,
+            claims.email, claims.plan_type, claims.subscription_expires_at,
+        )?;
+        if load_accounts()?.active_account_id.as_deref() == Some(account_id.as_str()) {
             if let Err(err) = switch_to_account(&updated) {
-                // The new pair is already in accounts.json; the next switch writes it out.
-                crate::applog::log("ERROR", &format!("{}: auth.json not updated after token refresh: {err}", account.name));
+                crate::applog::log("ERROR", &format!("{name}: auth.json not updated after token refresh: {err}"));
             }
         }
-    }
-
-    Ok(updated)
+        Ok(updated)
+    }).await?
 }
 
 /// Build a new ChatGPT account from a refresh token.
@@ -220,7 +203,7 @@ pub async fn refresh_claude_tokens(account: &StoredAccount) -> Result<StoredAcco
         anyhow::bail!("Missing refresh token for account {}", account.name);
     }
 
-    let client = reqwest::Client::new();
+    let client = crate::http_client()?;
     let response = client
         .post(CLAUDE_TOKEN_URL)
         .json(&serde_json::json!({
@@ -244,12 +227,10 @@ pub async fn refresh_claude_tokens(account: &StoredAccount) -> Result<StoredAcco
         .context("Failed to parse Claude token refresh response")?;
 
     let expires_at = Utc::now().timestamp_millis() + refreshed.expires_in * 1000;
-    super::storage::update_account_claude_tokens(
-        &account.id,
-        refreshed.access_token,
-        refreshed.refresh_token,
-        expires_at,
-    )
+    let id = account.id.clone();
+    tokio::task::spawn_blocking(move || super::storage::update_account_claude_tokens(
+        &id, refreshed.access_token, refreshed.refresh_token, expires_at,
+    )).await?
 }
 
 /// Ensure the ACTIVE Claude account's in-DB tokens reflect the live credentials
@@ -293,7 +274,7 @@ pub async fn ensure_claude_tokens_fresh(account: &StoredAccount) -> Result<Store
 }
 
 async fn refresh_tokens_with_refresh_token(refresh_token: &str) -> Result<RefreshTokenResponse> {
-    let client = reqwest::Client::new();
+    let client = crate::http_client()?;
     let body = format!(
         "grant_type=refresh_token&refresh_token={}&client_id={}",
         urlencoding::encode(refresh_token),

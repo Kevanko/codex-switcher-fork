@@ -153,64 +153,38 @@ async fn fetch_code(addr: String, pass: String, since: Option<i64>) -> Result<Op
 // ── IMAP ──────────────────────────────────────────────────────────────────────
 // ponytail: INBOX only, last 15 messages; add Junk/Spam if codes land there.
 
-/// IMAP servers shared by mailbox resellers. One server hosts many domains
-/// (dagonmail.com lives on imap.smakmail.com, microversemail.com on firstmail.ltd),
-/// so after `imap.<domain>` every known server is tried.
-const SHARED_IMAP_HOSTS: &[&str] = &["imap.firstmail.ltd", "imap.smakmail.com", "imap.notletters.com"];
-
-/// Which host worked last time for an address - tried first next time.
-static WORKING_HOST: std::sync::Mutex<Option<std::collections::HashMap<String, String>>> = std::sync::Mutex::new(None);
-
-fn remember_host(addr: &str, host: &str) {
-    let mut g = WORKING_HOST.lock().unwrap_or_else(|p| p.into_inner());
-    g.get_or_insert_with(Default::default).insert(addr.to_string(), host.to_string());
-}
-
-fn imap_hosts(addr: &str) -> Result<Vec<String>, String> {
-    let domain = addr.rsplit_once('@').map(|(_, d)| d.trim()).filter(|d| !d.is_empty()).ok_or("Неверный адрес почты")?;
-    if domain.eq_ignore_ascii_case("gmail.com") || domain.eq_ignore_ascii_case("googlemail.com") {
-        return Ok(vec!["imap.gmail.com".to_owned()]);
-    }
-    let mut hosts: Vec<String> = Vec::new();
-    if let Some(h) = WORKING_HOST.lock().unwrap_or_else(|p| p.into_inner()).as_ref().and_then(|m| m.get(addr)) {
-        hosts.push(h.clone());
-    }
-    hosts.push(format!("imap.{domain}"));
-    hosts.extend(SHARED_IMAP_HOSTS.iter().map(|h| h.to_string()));
-    let mut seen = std::collections::HashSet::new();
-    hosts.retain(|h| seen.insert(h.clone()));
-    Ok(hosts)
-}
-
-/// Plain-language reason, keeping the server's wording only when it adds something.
-fn explain(errors: &[String]) -> String {
-    if errors.iter().any(|e| e.contains("AUTHENTICATIONFAILED") || e.contains("Authentication failed") || e.contains("bad credentials") || e.contains("Почта не пустила")) {
-        return "Неверный адрес или пароль почты (или этот почтовый сервис пока не поддерживается)".into();
-    }
-    format!("Не удалось подключиться к почте: {}", errors.join("; "))
+/// Select exactly one server. Authentication failures never redirect credentials.
+fn imap_host(addr: &str) -> Result<String, String> {
+    let domain = addr.rsplit_once('@').map(|(_, domain)| domain.trim().to_ascii_lowercase())
+        .filter(|domain| {
+            domain.contains('.') && domain.len() <= 248 && domain.split('.').all(|label| {
+                !label.is_empty() && label.len() <= 63
+                    && !label.starts_with('-') && !label.ends_with('-')
+                    && label.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            })
+        })
+        .ok_or("Неверный адрес почты")?;
+    let host = match domain.as_str() {
+        "gmail.com" | "googlemail.com" => "imap.gmail.com",
+        "outlook.com" | "hotmail.com" | "live.com" => "outlook.office365.com",
+        "yandex.ru" | "yandex.com" | "ya.ru" => "imap.yandex.ru",
+        "firstmail.ltd" | "microversemail.com" => "imap.firstmail.ltd",
+        "smakmail.com" | "dagonmail.com" => "imap.smakmail.com",
+        "notletters.com" => "imap.notletters.com",
+        _ => return Ok(format!("imap.{domain}")),
+    };
+    Ok(host.to_owned())
 }
 
 fn imap_latest_code(addr: &str, pass: &str, since: Option<i64>) -> Result<Option<MailCode>, String> {
-    let mut errors = Vec::new();
-    for host in imap_hosts(addr)? {
-        match imap_latest_code_on(&host, addr, pass, since) {
-            Ok(v) => { remember_host(addr, &host); return Ok(v); }
-            Err(e) => errors.push(e),
-        }
-    }
-    Err(explain(&errors))
+    imap_latest_code_on(&imap_host(addr)?, addr, pass, since)
 }
 
-/// Proves the address and password work (a real IMAP login) - nothing is saved on failure.
+/// Proves the address and password work. Nothing is saved on failure.
 fn imap_check(addr: &str, pass: &str) -> Result<(), String> {
-    let mut errors = Vec::new();
-    for host in imap_hosts(addr)? {
-        match imap_login_on(&host, addr, pass) {
-            Ok(mut s) => { let _ = s.logout(); remember_host(addr, &host); return Ok(()); }
-            Err(e) => errors.push(e),
-        }
-    }
-    Err(explain(&errors))
+    let mut session = imap_login_on(&imap_host(addr)?, addr, pass)?;
+    let _ = session.logout();
+    Ok(())
 }
 
 #[tauri::command]
@@ -362,9 +336,21 @@ fn find_code(s: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn selects_only_the_mailbox_domain_or_an_explicit_provider() {
+        for (address, host) in [
+            ("user@company.example", "imap.company.example"),
+            ("user@OUTLOOK.COM", "outlook.office365.com"),
+            ("user@microversemail.com", "imap.firstmail.ltd"),
+        ] {
+            assert_eq!(super::imap_host(address).unwrap(), host);
+        }
+        assert!(super::imap_host("user@example.com:993").is_err());
+    }
+
+    #[test]
     fn gmail_credentials_go_only_to_google_imap() {
         for address in ["example@GMAIL.com", "example@googlemail.com"] {
-            assert_eq!(super::imap_hosts(address).unwrap(), ["imap.gmail.com"]);
+            assert_eq!(super::imap_host(address).unwrap(), "imap.gmail.com");
         }
     }
 

@@ -60,7 +60,6 @@ pub fn run() {
             // OAuth account isn't silently shadowed ("connectors disabled … takes
             // precedence"). Best-effort, off the UI thread.
             std::thread::spawn(|| {
-                #[cfg(windows)]
                 if let Err(error) = auth::storage::migrate_local_sign_in_fields() {
                     crate::applog::log("WARN", &format!("Sign-in storage migration: {error:#}"));
                 }
@@ -178,4 +177,15 @@ pub fn run() {
                 app.remove_tray_by_id("codex-switcher-tray");
             }
         });
+}
+
+/// Reuse connections and bound the time OAuth and usage calls can hold a lock.
+pub(crate) fn http_client() -> anyhow::Result<&'static reqwest::Client> {
+    static HTTP: std::sync::OnceLock<Result<reqwest::Client, reqwest::Error>> = std::sync::OnceLock::new();
+    HTTP.get_or_init(|| reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(30))
+        .build())
+        .as_ref()
+        .map_err(|error| anyhow::anyhow!("Could not initialize the HTTP client: {error}"))
 }

@@ -45,7 +45,7 @@ pub struct CodexProcessInfo {
 /// Check for running Codex processes
 #[tauri::command]
 pub async fn check_codex_processes() -> Result<CodexProcessInfo, String> {
-    let (pids, bg_count) = find_codex_processes().map_err(|e| e.to_string())?;
+    let (pids, bg_count) = super::run_blocking(|| find_codex_processes().map_err(|e| e.to_string())).await?;
     let count = pids.len();
 
     Ok(CodexProcessInfo {
@@ -54,6 +54,35 @@ pub async fn check_codex_processes() -> Result<CodexProcessInfo, String> {
         can_switch: count == 0,
         pids,
     })
+}
+
+#[cfg(any(unix, test))]
+fn unix_process_row(line: &str) -> Option<(u32, &str, &str)> {
+    let (pid, rest) = line.trim_start().split_once(char::is_whitespace)?;
+    let (tty, command) = rest.trim_start().split_once(char::is_whitespace)?;
+    let command = command.trim_start();
+    (!command.is_empty()).then_some((pid.parse().ok()?, tty, command))
+}
+
+#[cfg(any(unix, test))]
+fn mac_codex_executable(command: &str) -> Option<&str> {
+    const SUFFIX: &str = ".app/Contents/MacOS/Codex";
+    if !command.starts_with('/') || command.contains("Codex Helper") || command.contains("CodexBar") {
+        return None;
+    }
+    let end = command.find(SUFFIX)? + SUFFIX.len();
+    let (path, args) = command.split_at(end);
+    (args.is_empty() || args.starts_with(char::is_whitespace)).then_some(path)
+}
+
+#[cfg(test)]
+#[test]
+fn mac_restart_target_preserves_spaces_and_excludes_helpers() {
+    let (pid, tty, command) = unix_process_row("   42   ??   /Volumes/My  Disk/Codex.app/Contents/MacOS/Codex --flag").unwrap();
+    assert_eq!((pid, tty), (42, "??"));
+    assert_eq!(mac_codex_executable(command), Some("/Volumes/My  Disk/Codex.app/Contents/MacOS/Codex"));
+    assert_eq!(mac_codex_executable("/Applications/Codex.app/Contents/MacOS/Codex Helper"), None);
+    assert_eq!(mac_codex_executable("/Applications/Codex.app/Contents/MacOS/CodexBar"), None);
 }
 
 /// Find all running codex processes. Returns (active_pids, background_count)
@@ -66,28 +95,13 @@ fn find_codex_processes() -> anyhow::Result<(Vec<u32>, usize)> {
         // Include TTY so we can distinguish interactive CLI sessions from
         // background helper processes such as lingering app-server instances.
         let output = Command::new("ps")
-            .args(["-axo", "pid=,tty=,command="])
+            .args(["-ww", "-axo", "pid=,tty=,command="])
             .output();
 
         if let Ok(output) = output {
             let stdout = String::from_utf8_lossy(&output.stdout);
             for line in stdout.lines() {
-                let line = line.trim();
-                if line.is_empty() {
-                    continue;
-                }
-
-                let mut parts = line.split_whitespace();
-                let Some(pid_str) = parts.next() else {
-                    continue;
-                };
-                let Some(tty) = parts.next() else {
-                    continue;
-                };
-                let command = parts.collect::<Vec<_>>().join(" ");
-                if command.is_empty() {
-                    continue;
-                }
+                let Some((pid, tty, command)) = unix_process_row(line) else { continue };
 
                 let lowercase_command = command.to_ascii_lowercase();
                 let is_switcher = lowercase_command.contains("codex-switcher");
@@ -102,17 +116,11 @@ fn find_codex_processes() -> anyhow::Result<(Vec<u32>, usize)> {
                 // instead of relying on the first token.
                 let first_token = command.split_whitespace().next().unwrap_or("");
                 let is_codex_cli = first_token == "codex" || first_token.ends_with("/codex");
-                let is_codex_desktop = command.contains(".app/Contents/MacOS/Codex")
-                    && !command.contains("Codex Helper")
-                    && !command.contains("CodexBar");
+                let is_codex_desktop = mac_codex_executable(command).is_some();
 
                 if !is_codex_cli && !is_codex_desktop {
                     continue;
                 }
-
-                let Ok(pid) = pid_str.parse::<u32>() else {
-                    continue;
-                };
 
                 if pid == std::process::id() || pids.contains(&pid) {
                     continue;
@@ -155,43 +163,27 @@ pub fn snapshot_restart_target() -> anyhow::Result<(Vec<u32>, Option<CodexRestar
     #[cfg(unix)]
     {
         let output = Command::new("ps")
-            .args(["-axo", "pid=,tty=,command="])
+            .args(["-ww", "-axo", "pid=,tty=,command="])
             .output()?;
         let stdout = String::from_utf8_lossy(&output.stdout);
         let mut active_pids = Vec::new();
         let mut restart_target = None;
 
         for line in stdout.lines() {
-            let line = line.trim();
-            if line.is_empty() {
-                continue;
-            }
-
-            let mut parts = line.split_whitespace();
-            let Some(pid_str) = parts.next() else {
-                continue;
-            };
-            let Some(tty) = parts.next() else {
-                continue;
-            };
-            let command = parts.collect::<Vec<_>>().join(" ");
+            let Some((pid, tty, command)) = unix_process_row(line) else { continue };
             let lowercase_command = command.to_ascii_lowercase();
             if lowercase_command.contains("codex-switcher") {
                 continue;
             }
 
+            let desktop_executable = mac_codex_executable(command);
             let first_token = command.split_whitespace().next().unwrap_or("");
             let is_codex_cli = first_token == "codex" || first_token.ends_with("/codex");
-            let is_codex_desktop = command.contains(".app/Contents/MacOS/Codex")
-                && !command.contains("Codex Helper")
-                && !command.contains("CodexBar");
+            let is_codex_desktop = desktop_executable.is_some();
             if !is_codex_cli && !is_codex_desktop {
                 continue;
             }
 
-            let Ok(pid) = pid_str.parse::<u32>() else {
-                continue;
-            };
             if pid == std::process::id() {
                 continue;
             }
@@ -208,7 +200,7 @@ pub fn snapshot_restart_target() -> anyhow::Result<(Vec<u32>, Option<CodexRestar
                 active_pids.push(pid);
                 if restart_target.is_none() {
                     restart_target = Some(CodexRestartTarget {
-                        executable_path: Some(first_token.to_string()),
+                        executable_path: Some(desktop_executable.unwrap_or(first_token).to_string()),
                         app_user_model_id: None,
                     });
                 }
@@ -300,6 +292,7 @@ fn stop_windows_codex(pids: &[u32]) -> anyhow::Result<()> {
 
 #[cfg(windows)]
 const WINDOWS_STOP_CODEX: &str = r#"
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new()
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $tree = @(Get-CimInstance Win32_Process)
@@ -507,6 +500,7 @@ fn find_windows_codex_processes() -> anyhow::Result<(Vec<u32>, usize)> {
 #[cfg(windows)]
 fn query_windows_codex_processes() -> anyhow::Result<Vec<WindowsCodexProcess>> {
     const POWERSHELL_SCRIPT: &str = r#"
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new()
 Get-CimInstance Win32_Process |
   Where-Object { $_.Name -ieq 'codex.exe' -or $_.Name -ieq 'ChatGPT.exe' } |
   ForEach-Object {
@@ -640,6 +634,7 @@ fn get_windows_codex_app_user_model_id(process: &WindowsCodexProcess) -> Option<
 #[cfg(windows)]
 fn find_windows_codex_app_user_model_id() -> anyhow::Result<Option<String>> {
     const POWERSHELL_SCRIPT: &str = r#"
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new()
 Get-StartApps |
   Where-Object { $_.AppID -like 'OpenAI.Codex*' } |
   Select-Object -First 1 -ExpandProperty AppID

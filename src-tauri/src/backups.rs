@@ -1,6 +1,6 @@
 //! Snapshots of accounts.json. A restore first snapshots the current file, so the restore itself
 //! can be undone. Codex's own state is not part of a snapshot.
-//! Windows snapshots protect sign-in fields with DPAPI. Tokens remain sensitive.
+//! Local snapshots use the same OS-backed encryption as the active account store.
 
 use crate::auth::{get_config_dir, with_store};
 use crate::types::AccountsStore;
@@ -51,7 +51,6 @@ pub fn create(reason: &str) -> Result<BackupInfo> {
 
 pub(crate) fn snapshot_on_startup() -> Result<()> {
     with_store(|store| {
-        #[cfg(windows)]
         {
             let current = root()?;
             let legacy = get_config_dir()?.join("backups");
@@ -64,11 +63,7 @@ pub(crate) fn snapshot_on_startup() -> Result<()> {
                 }
             }
         }
-        if !store.accounts.is_empty()
-            || !store.claude_token_accounts.is_empty()
-            || !store.gateway_accounts.is_empty()
-            || !store.zcode_accounts.is_empty()
-        {
+        if store.profile_count() > 0 {
             checkpoint(store, "automatic")?;
         }
         Ok(((), false))
@@ -142,10 +137,7 @@ pub(crate) fn snapshot(
         created: now.format("%d.%m.%Y %H:%M:%S").to_string(),
         reason: reason.to_owned(),
         bound_accounts: Some(bindings(store).len()),
-        accounts: store.accounts.len()
-            + store.claude_token_accounts.len()
-            + store.gateway_accounts.len()
-            + store.zcode_accounts.len(),
+        accounts: store.profile_count(),
     };
     fs::write(
         staging.path().join(MANIFEST),
@@ -238,9 +230,14 @@ pub(crate) fn restore(id: &str) -> Result<()> {
     let restored: AccountsStore = crate::auth::credential_storage::decode(&bytes)
         .context("Не удалось прочитать данные локального бэкапа")?;
     with_store(|store| {
+        let mut merged = store.clone();
+        if !merge(&mut merged, restored) {
+            return Ok(((), false));
+        }
         // Keep the accounts we are about to change, so the restore itself can be undone.
         snapshot(store, "before-restore", Some(id))?;
-        Ok(((), merge(store, restored)))
+        *store = merged;
+        Ok(((), true))
     })
 }
 
@@ -287,6 +284,11 @@ pub(crate) fn merge(store: &mut AccountsStore, restored: AccountsStore) -> bool 
         }
         fill!(email, plan_type, subscription_expires_at, last_used_at);
         for (key, value) in old.extra {
+            // These flags describe the login at snapshot time. An absent flag in
+            // the live profile can mean a later sign-in cleared it.
+            if key == crate::types::StoredAccount::SIGN_IN_ISSUE_KEY || key == crate::api::usage::DEACTIVATED_KEY {
+                continue;
+            }
             if current.extra.get(&key).is_none_or(Value::is_null) {
                 current.extra.insert(key, value);
                 changed = true;
@@ -321,25 +323,28 @@ pub(crate) fn merge(store: &mut AccountsStore, restored: AccountsStore) -> bool 
 
 #[tauri::command]
 pub(crate) async fn list_backups() -> Result<Vec<BackupInfo>, String> {
-    list().map_err(|error| format!("{error:#}"))
+    crate::commands::run_blocking(|| list().map_err(|error| format!("{error:#}"))).await
 }
 
 #[tauri::command]
 pub(crate) async fn create_backup() -> Result<Vec<BackupInfo>, String> {
-    create("manual").map_err(|error| format!("{error:#}"))?;
-    list().map_err(|error| format!("{error:#}"))
+    crate::commands::run_blocking(|| {
+        create("manual").and_then(|_| list()).map_err(|error| format!("{error:#}"))
+    }).await
 }
 
 #[tauri::command]
 pub(crate) async fn restore_backup(id: String) -> Result<Vec<BackupInfo>, String> {
-    restore(&id).map_err(|error| format!("{error:#}"))?;
-    list().map_err(|error| format!("{error:#}"))
+    crate::commands::run_blocking(move || {
+        restore(&id).and_then(|_| list()).map_err(|error| format!("{error:#}"))
+    }).await
 }
 
 #[tauri::command]
 pub(crate) async fn delete_backup(id: String) -> Result<Vec<BackupInfo>, String> {
-    delete(&id).map_err(|error| format!("{error:#}"))?;
-    list().map_err(|error| format!("{error:#}"))
+    crate::commands::run_blocking(move || {
+        delete(&id).and_then(|_| list()).map_err(|error| format!("{error:#}"))
+    }).await
 }
 
 #[cfg(test)]
@@ -386,11 +391,21 @@ mod tests {
         old["totp_secret"] = json!("GEZDGNBV");
         old["mail_login"] = json!({"address": "mail@example.com", "password": "fixture-mail"});
         old["login_password"] = json!("fixture-login");
-        let store = json!({"version": 1, "accounts": [old, account("acc-2", "sk-2")], "active_account_id": "acc-2"});
+        old["deactivated_at"] = json!("2026-11-12T00:00:00Z");
+        old["last_sign_in_issue"] = json!("auth_revoked");
+        let store = json!({
+            "version": 1,
+            "accounts": [old, account("acc-2", "sk-2")],
+            "active_account_id": "acc-2",
+            "claude_token_accounts": [{
+                "id": "cli", "name": "CLI fixture", "token": "cli-token-fixture",
+                "created_at": "2026-11-12T00:00:00Z", "expires_at": "2027-11-12T00:00:00Z"
+            }]
+        });
         fs::write(fixture.path().join(ACCOUNTS), serde_json::to_vec(&store)?)?;
 
         let info = create("test")?;
-        assert_eq!(info.accounts, 2);
+        assert_eq!(info.accounts, 3);
         // Since the snapshot: acc-1 got a fresh key, acc-2 was removed, acc-3 added and made active.
         let now = json!({"version": 1, "accounts": [account("acc-1", "sk-new"), account("acc-3", "sk-3")], "active_account_id": "acc-3"});
         fs::write(fixture.path().join(ACCOUNTS), serde_json::to_vec(&now)?)?;
@@ -412,11 +427,16 @@ mod tests {
         assert_eq!(acc1.extra["totp_secret"], "GEZDGNBV");
         assert_eq!(acc1.extra["mail_login"]["password"], "fixture-mail");
         assert_eq!(acc1.extra["login_password"], "fixture-login");
+        assert!(!acc1.extra.contains_key("deactivated_at"));
+        assert!(!acc1.extra.contains_key("last_sign_in_issue"));
         assert_eq!(merged.active_account_id.as_deref(), Some("acc-3"));
+        assert_eq!(merged.claude_token_accounts[0].id, "cli");
 
         let backups = list()?;
         assert!(backups.iter().any(|item| item.id == info.id));
         assert!(backups.iter().any(|item| item.reason == "before-restore"));
+        restore(&info.id)?;
+        assert_eq!(list()?.len(), backups.len(), "a no-op restore must not create another snapshot");
         assert!(restore("../escape").is_err());
 
         // A broken manifest hides only its own snapshot.
@@ -501,9 +521,15 @@ mod tests {
             fs::write(dir.join(ACCOUNTS), empty)?;
         }
         let oldest = "20000101-000000-000-old";
+        fs::write(root()?.join(oldest).join(ACCOUNTS), serde_json::to_vec(&json!({
+            "version": 1,
+            "accounts": [account("recovered", "fixture")],
+            "active_account_id": null
+        }))?)?;
         restore(oldest)?;
         assert!(root()?.join(oldest).is_dir());
         assert_eq!(ids(&root()?)?.len(), KEEP + 1);
+        assert_eq!(crate::auth::load_accounts()?.accounts[0].id, "recovered");
         Ok(())
     }
 }

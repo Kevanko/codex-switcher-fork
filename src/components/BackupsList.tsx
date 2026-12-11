@@ -163,6 +163,9 @@ export function BackupsList({ ru, onRestored, onToast }: Props) {
                     ? ru ? "Добавить недостающие данные?" : "Restore missing data?"
                     : ru ? "Удалить бэкап?" : "Delete this backup?"}
                 </span>
+                <button type="button" className="btn btn--ghost btn--sm" onClick={() => setConfirm(null)}>
+                  {ru ? "Нет" : "No"}
+                </button>
                 <button
                   ref={yesRef}
                   type="button"
@@ -171,9 +174,6 @@ export function BackupsList({ ru, onRestored, onToast }: Props) {
                   onClick={() => void (confirm.action === "restore" ? restore(item.id) : remove(item.id))}
                 >
                   {ru ? "Да" : "Yes"}
-                </button>
-                <button type="button" className="btn btn--ghost btn--sm" onClick={() => setConfirm(null)}>
-                  {ru ? "Нет" : "No"}
                 </button>
               </span>
             ) : (

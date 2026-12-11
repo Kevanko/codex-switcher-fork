@@ -1,7 +1,7 @@
 {
   "name": "codex-switcher",
   "private": true,
-  "version": "0.3.25",
+  "version": "0.3.26",
   "description": "Unofficial desktop fork for local Codex account switching and usage tracking",
   "type": "module",
   "scripts": {
@@ -31,12 +31,10 @@
     "react-dom": "^19.1.0"
   },
   "devDependencies": {
-    "@tailwindcss/vite": "^4.1.18",
     "@tauri-apps/cli": "~2.10.1",
     "@types/react": "^19.1.8",
     "@types/react-dom": "^19.1.6",
     "@vitejs/plugin-react": "^4.6.0",
-    "tailwindcss": "^4.1.18",
     "typescript": "~5.8.3",
     "vite": "^7.0.4"
   }
