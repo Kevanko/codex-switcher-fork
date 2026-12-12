@@ -177,8 +177,16 @@ function Initialize-OldStore($tag, $exe) {
   $deadline = [DateTime]::UtcNow.AddSeconds(40)
   do {
     $store = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
-    if (($store.accounts | Where-Object id -eq 'e2e-1').protected_signin_dpapi) {
+    # Since 0.3.26 the account array is inside the whole-store DPAPI envelope.
+    $wholeStore = [version]$expected -ge [version]'0.3.26'
+    $ready = if ($wholeStore) {
+      $store.protected_store_dpapi_v1
+    } else {
+      ($store.accounts | Where-Object id -eq 'e2e-1').protected_signin_dpapi
+    }
+    if ($ready) {
       Stop-App
+      if ($wholeStore) { Check-Store "$tag before update" }
       Ok "$tag prepared its original DPAPI store"
       return
     }
