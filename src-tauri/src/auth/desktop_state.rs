@@ -138,14 +138,20 @@ fn keep_local_choice(db: &Connection, source: &str, destination: &str, now: i64)
     Ok(())
 }
 
+#[derive(Clone)]
 pub(crate) struct LocalDesktopState {
-    route: Option<String>,
+    route: Option<Value>,
     drafts: Map<String, Value>,
 }
 
 fn local_id<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
     let id = value.strip_prefix(prefix)?;
     (id.len() == 36 && Uuid::parse_str(id).is_ok()).then_some(id)
+}
+
+// Do not treat unknown draft formats, attachments or user edits as empty.
+fn placeholder(value: &Value) -> bool {
+    value.is_null() || value.as_str() == Some("") || value.as_object().is_some_and(Map::is_empty)
 }
 
 impl LocalDesktopState {
@@ -155,12 +161,16 @@ impl LocalDesktopState {
         }
         let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         db.busy_timeout(Duration::from_secs(2))?;
-        let route = match read_value(&db, scope, ROUTE)? {
-            Some(Value::String(route)) if local_id(&route, "/local/").is_some() => Some(route),
-            _ => None,
-        };
+        // Older desktops stored a path. Newer versions also need the sidebar
+        // location to reopen the same row, particularly for pinned chats.
+        let route = read_value(&db, scope, ROUTE)?.filter(|value| {
+            value.as_str()
+                .or_else(|| value.get("route").and_then(Value::as_str))
+                .and_then(|path| local_id(path, "/local/"))
+                .is_some()
+        });
         let mut drafts = read_drafts(&db)?;
-        drafts.retain(|key, _| local_id(key, "local:").is_some());
+        drafts.retain(|key, value| local_id(key, "local:").is_some() && !placeholder(value));
         Ok((route.is_some() || !drafts.is_empty()).then_some(Self { route, drafts }))
     }
 
@@ -217,7 +227,7 @@ impl LocalDesktopState {
             return Ok(false);
         }
         let current = read_drafts(db)?;
-        Ok(self.drafts.keys().any(|key| !current.contains_key(key)))
+        Ok(self.drafts.keys().any(|key| current.get(key).map_or(true, placeholder)))
     }
 
     pub(crate) fn replay_draft(&self, path: &Path, destination: &str) -> Result<bool> {
@@ -226,6 +236,13 @@ impl LocalDesktopState {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if !self.can_replay(&tx, destination)? {
             return Ok(false);
+        }
+        // A first launch can clear the route along with the drafts. Keep any
+        // navigation the user made while the new owner was being confirmed.
+        if let Some(route) = &self.route {
+            if read_value(&tx, destination, ROUTE)?.as_ref().map_or(true, placeholder) {
+                write_value(&tx, destination, ROUTE, route)?;
+            }
         }
         let inserted = self.insert_draft(&tx)?;
         tx.commit()?;
@@ -237,7 +254,7 @@ impl LocalDesktopState {
         db.busy_timeout(Duration::from_secs(2))?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Some(route) = &self.route {
-            write_value(&tx, destination, ROUTE, &Value::String(route.clone()))?;
+            write_value(&tx, destination, ROUTE, route)?;
             tx.execute(
                 "INSERT OR IGNORE INTO settings (scope, key, value) VALUES ('global', ?1, '{}')",
                 [destination],
@@ -255,13 +272,14 @@ impl LocalDesktopState {
             return Ok(false);
         }
         let mut drafts = read_drafts(db)?;
-        let previous_count = drafts.len();
+        let mut changed = false;
         for (key, draft) in &self.drafts {
-            if !drafts.contains_key(key) {
+            if drafts.get(key).map_or(true, placeholder) {
+                changed = true;
                 drafts.insert(key.clone(), draft.clone());
             }
         }
-        if drafts.len() == previous_count {
+        if !changed {
             return Ok(false);
         }
         write_value(db, "atom", DRAFTS, &Value::Object(drafts))?;
@@ -464,7 +482,10 @@ mod tests {
             ) WITHOUT ROWID",
         )?;
         let id = "01900000-0000-7000-8000-000000000001";
-        let route = json!(format!("/local/{id}"));
+        let route = json!({
+            "route": format!("/local/{id}"),
+            "row": {"sidebarThreadLocationId": "pinned:local-fixture"}
+        });
         let key = format!("local:{id}");
         let closed = "local:01900000-0000-7000-8000-000000000002";
         let remote = "remote:01900000-0000-7000-8000-000000000003";
@@ -474,7 +495,12 @@ mod tests {
         write_value(&db, "global", CONTENT_OWNER, &json!("old"))?;
         write_value(&db, "atom", DRAFTS, &json!({(&key): draft, (closed): {"prompt": "closed"}, (remote): {"prompt": "remote"}}))?;
         let chat = LocalDesktopState::capture(&path, "old")?.unwrap();
-        assert!(chat.route.is_some());
+        assert_eq!(chat.route, Some(route.clone()));
+        for invalid in [json!({"route": "/cloud/thread"}), json!({"route": "/local/bad"}),
+            json!({"row": {"sidebarThreadLocationId": "chats"}})] {
+            write_value(&db, "invalid", ROUTE, &invalid)?;
+            assert!(LocalDesktopState::capture(&path, "invalid")?.unwrap().route.is_none());
+        }
         assert_eq!(chat.drafts.len(), 2);
         let without_open_chat = LocalDesktopState::capture(&path, "no-route")?.unwrap();
         assert!(without_open_chat.route.is_none());
@@ -483,6 +509,7 @@ mod tests {
         let after_close = LocalDesktopState::capture(&path, "old")?.unwrap();
         let chat = chat.with_after_close(after_close);
         chat.restore(&path, &destination, false)?;
+        assert_eq!(read_value(&db, &destination, ROUTE)?, Some(route.clone()));
         let newer = json!({"prompt": "New input"});
         let surviving = json!({(&key): newer, "other": {"prompt": "keep"}});
         write_value(&db, "atom", DRAFTS, &surviving)?;
@@ -498,8 +525,10 @@ mod tests {
         );
         assert_eq!(read_value(&db, &destination, ROUTE)?, Some(current_route));
         assert!(!chat.replay_draft(&path, &destination)?);
-        write_value(&db, "atom", DRAFTS, &json!({}))?;
+        write_value(&db, &destination, ROUTE, &Value::Null)?;
+        write_value(&db, "atom", DRAFTS, &json!({(&key): null, (closed): {}}))?;
         assert!(chat.replay_draft(&path, &destination)?);
+        assert_eq!(read_value(&db, &destination, ROUTE)?, Some(route));
         assert_eq!(
             read_value(&db, "atom", DRAFTS)?,
             Some(json!({(&key): draft, (closed): {"prompt": "last edit before close"}}))

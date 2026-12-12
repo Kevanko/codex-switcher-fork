@@ -384,13 +384,27 @@ pub(crate) fn restore_windows_codex_draft(
                 chat.replay_draft(db, destination)
             })();
             match replayed {
-                Ok(true) => crate::applog::log("INFO", "Restored local Codex drafts after account confirmation"),
+                Ok(true) => crate::applog::log("INFO", "Wrote local drafts to Codex storage before relaunch"),
                 Ok(false) => crate::applog::log("INFO", "Skipped draft restore because Codex state changed during close"),
                 Err(error) => crate::applog::log("WARN", &format!("Could not restore the Codex draft: {error:#}")),
             }
             if !restart_codex_process(target)? {
                 anyhow::bail!("Codex could not be relaunched after restoring the draft");
             }
+            // Verify persistence after startup without blocking the switch or
+            // writing over input that the user may have edited or submitted.
+            let (snapshot, path, owner) = (chat.clone(), db.to_owned(), destination.to_owned());
+            let _ = std::thread::Builder::new().name("draft-check".into()).spawn(move || {
+                std::thread::sleep(Duration::from_secs(10));
+                if !matches!(crate::auth::desktop_state::LocalDesktopState::owner_confirmed(&path, &owner), Ok(true)) {
+                    return;
+                }
+                match snapshot.needs_draft_replay(&path, &owner) {
+                    Ok(true) => crate::applog::log("WARN", "Draft entries missing after relaunch or submission. Text copies in notes/switcher-drafts"),
+                    Ok(false) => crate::applog::log("INFO", "Local draft entries present in storage after relaunch"),
+                    Err(_) => crate::applog::log("WARN", "Could not verify local draft entries after relaunch"),
+                }
+            });
         }
         Ok(false) => {}
         Err(error) => crate::applog::log("WARN", &format!("Draft left in notes/switcher-drafts: {error:#}")),
