@@ -10,7 +10,7 @@ Hit a limit — switch to the next account in one click and keep coding.
 [![Release](https://img.shields.io/github/v/release/Kevanko/codex-switcher-fork?style=flat-square&color=3b82f6)](https://github.com/Kevanko/codex-switcher-fork/releases/latest)
 ![Platforms](https://img.shields.io/badge/Windows%20·%20macOS%20·%20Linux-10131a?style=flat-square)
 
-![Codex Switcher](screenshots/codex-switcher.gif)
+![Codex Switcher](docs/screenshots/codex-switcher.gif)
 
 </div>
 
@@ -40,7 +40,7 @@ The app updates itself from GitHub releases.
 
 Plus: encrypted backup (`.cswf`), one toggle to hide all emails, RU/EN, light/dark theme. MCP connector logins in `.credentials.json` stay intact when you switch Claude accounts.
 
-![Screenshot](screenshots/app-dark.png)
+![Screenshot](docs/screenshots/app-dark.png)
 
 ## Build from source
 

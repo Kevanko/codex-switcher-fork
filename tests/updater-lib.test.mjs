@@ -1,9 +1,9 @@
-// node --test scripts/updater-lib.test.mjs — runs on every push. Pins the updater logic the release
+// node --test tests/updater-lib.test.mjs — runs on every push. Pins the updater logic the release
 // gate relies on, so the gate itself cannot quietly stop catching things.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { INSTALL_KINDS, isNewer, pickEntry } from "./updater-lib.mjs";
+import { INSTALL_KINDS, isNewer, pickEntry } from "../scripts/updater-lib.mjs";
 
 const e = (file) => ({ url: `https://x/releases/download/v1.0.0/${file}`, signature: "sig" });
 // The manifest shape tauri-action writes with updaterJsonPreferNsis: true.

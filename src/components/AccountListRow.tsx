@@ -184,10 +184,10 @@ export function AccountListRow({
                   <span className="acc-win-l">{w.short}</span>
                   <span className="acc-win-bars">
                     <span className="meter acc-win-m">
-                      <span
+                      {w.remaining !== null && <span
                         className={"meter-fill meter-fill--" + getMeterTone(w.remaining)}
-                        style={{ width: Math.max(2, w.remaining ?? 0) + "%" }}
-                      />
+                        style={{ width: Math.max(2, w.remaining) + "%" }}
+                      />}
                     </span>
                     {w.elapsed !== null && (
                       <span className="reset-line" title={locale_label("до сброса", "until reset", locale)}>

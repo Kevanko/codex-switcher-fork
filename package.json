@@ -1,11 +1,12 @@
 {
   "name": "codex-switcher",
   "private": true,
-  "version": "0.3.27",
+  "version": "0.3.28",
   "description": "Unofficial desktop fork for local Codex account switching and usage tracking",
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "test": "node --test tests/updater-lib.test.mjs tests/usage.test.mjs",
     "build": "tsc && vite build",
     "preview": "vite preview",
     "tauri": "node ./scripts/run-with-rust.mjs tauri",

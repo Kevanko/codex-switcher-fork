@@ -6,7 +6,7 @@ export type LimitWindowKind = "primary" | "weekly" | "rolling";
 export interface VisibleLimitWindow {
   key: string;
   kind: LimitWindowKind;
-  usedPercent: number;
+  usedPercent: number | null;
   windowMinutes: number | null;
   resetsAt: number | null;
 }
@@ -58,14 +58,34 @@ export function getVisibleLimitWindows(account: AccountWithUsage): VisibleLimitW
 
   // A passed reset is not proof of available quota.
   const nowSec = Date.now() / 1000;
-  return windows.filter(w => w.resetsAt == null || w.resetsAt > nowSec);
+  // Keep the observed window label until a fresh response replaces the snapshot.
+  return windows.map(w => w.resetsAt != null && w.resetsAt <= nowSec
+    ? { ...w, usedPercent: null, resetsAt: null }
+    : w);
+}
+
+// One targeted request per observed reset. A short grace period lets the server
+// roll the window over. A repeated old timestamp must not cause a retry loop.
+export function nextQuotaRefreshAt(account: AccountWithUsage, lastAttempt: number, blockedUntil: number): number {
+  const u = account.usage;
+  if (account.provider !== "codex" || account.auth_mode !== "chat_g_p_t" ||
+      account.deactivated || account.last_sign_in_issue || account.usageLoading ||
+      !u || u.error || u.from_cache) return Infinity;
+  let next = Infinity;
+  for (const reset of [u.primary_resets_at, u.secondary_resets_at]) {
+    if (!reset || reset <= 0) continue;
+    const due = reset * 1000 + 2000;
+    if (due > lastAttempt) next = Math.min(next, due);
+  }
+  return Math.max(next, blockedUntil);
 }
 
 export function getEffectiveRemainingPercent(account: AccountWithUsage): number | null {
   const windows = getVisibleLimitWindows(account);
-  if (windows.length === 0) return null;
-
-  return Math.min(...windows.map((window) => Math.max(0, 100 - window.usedPercent)));
+  const remaining = windows.map(w => getUsageRemaining(w.usedPercent));
+  if (remaining.includes(0)) return 0;
+  if (!remaining.length || remaining.includes(null)) return null;
+  return Math.min(...remaining.map(value => value!));
 }
 
 export function isAccountFullyLimited(account: AccountWithUsage): boolean {
@@ -74,7 +94,7 @@ export function isAccountFullyLimited(account: AccountWithUsage): boolean {
 }
 
 export function getMostLimitedResetWindow(account: AccountWithUsage): VisibleLimitWindow | null {
-  const windows = getVisibleLimitWindows(account);
+  const windows = getVisibleLimitWindows(account).filter(w => w.usedPercent !== null);
   if (windows.length === 0) return null;
 
   return windows.reduce((lowest, current) => {

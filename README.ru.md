@@ -10,7 +10,7 @@
 [![Релиз](https://img.shields.io/github/v/release/Kevanko/codex-switcher-fork?style=flat-square&color=3b82f6&label=релиз)](https://github.com/Kevanko/codex-switcher-fork/releases/latest)
 ![Платформы](https://img.shields.io/badge/Windows%20·%20macOS%20·%20Linux-10131a?style=flat-square)
 
-![Codex Switcher](screenshots/codex-switcher.gif)
+![Codex Switcher](docs/screenshots/codex-switcher.gif)
 
 </div>
 
@@ -40,7 +40,7 @@
 
 А также: зашифрованный бэкап (`.cswf`), скрытие всех email одним переключателем, RU/EN, светлая/тёмная тема. Логины MCP-коннекторов в `.credentials.json` не трогаются при смене Claude-аккаунта.
 
-![Скриншот](screenshots/app-dark.png)
+![Скриншот](docs/screenshots/app-dark.png)
 
 ## Сборка из исходников
 

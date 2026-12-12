@@ -69,8 +69,8 @@ jobs:
             echo "::error::tag $TAG does not match app version $pkg"; exit 1
           fi
 
-      - name: Updater logic tests (install-type selection, semver, pinned key/endpoint)
-        run: node --test scripts/updater-lib.test.mjs
+      - name: Quota reset and updater tests
+        run: pnpm test
 
       - name: Updater config and verifier self-test
         # The live manifest of the current release must verify with the shipped pubkey.

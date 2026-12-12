@@ -582,10 +582,10 @@ export function AccountDetailPanel({
                   </div>
                   <span className="meter" style={{ height: 6 }}>
                     {/* Fill = remaining (drains as used), matching the % label and the list-row meter. */}
-                    <span
+                    {item.remaining !== null && <span
                       className={"meter-fill meter-fill--" + getMeterTone(item.remaining)}
-                      style={{ width: (item.remaining !== null ? Math.min(100, Math.max(2, item.remaining)) : 2) + "%" }}
-                    />
+                      style={{ width: Math.min(100, Math.max(2, item.remaining)) + "%" }}
+                    />}
                   </span>
                   {remaining !== null && remaining <= 0 && (item.remaining ?? 0) > 0 && (
                     <div className="limit-blocked">{locale_label("Недоступно: другой лимит исчерпан", "Unavailable: another limit is used up", locale)}</div>

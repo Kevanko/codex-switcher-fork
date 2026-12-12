@@ -8,6 +8,7 @@ import type {
   MailCode,
 } from "../types";
 import { invokeBackend, isTauriRuntime, type FileSource } from "../lib/platform";
+import { nextQuotaRefreshAt } from "../lib/usageModel";
 
 type SignInIssue = NonNullable<AccountInfo["last_sign_in_issue"]>;
 
@@ -229,7 +230,7 @@ export function useAccounts() {
         // Parked (inactive) *Claude* accounts are frozen like a powered-off PC:
         // never contacted, served from cache only. Anthropic rotates refresh
         // tokens with reuse detection, so refreshing an account another client
-        // also holds logs that client out of everything (see PROBLEMS.md).
+        // also holds logs that client out of everything (see docs/claude-sessions.md).
         //
         // Codex is different: get_usage_with_chatgpt_auth reads a parked account
         // with its stored *access* token and never touches the token endpoint —
@@ -800,6 +801,40 @@ export function useAccounts() {
 
     return () => clearInterval(interval);
   }, [loadAccounts, refreshUsage]);
+
+  // Share one deadline across profiles. Catch up after sleep or returning
+  // from the tray without polling every account on focus.
+  useEffect(() => {
+    const dueAt = (a: AccountWithUsage) => nextQuotaRefreshAt(a,
+      usageAttemptAtRef.current[a.id] ?? 0, usageBlockedUntilRef.current[a.id] ?? 0);
+    const refreshDue = () => {
+      if (document.hidden || !navigator.onLine) return;
+      const now = Date.now();
+      const due = accountsRef.current.filter(a => dueAt(a) <= now);
+      if (due.length) void refreshUsage(due).catch(() => {});
+    };
+    let timer: number | undefined;
+    const schedule = () => {
+      window.clearTimeout(timer);
+      if (document.hidden || !navigator.onLine) return;
+      const next = accountsRef.current.reduce((min, a) => Math.min(min, dueAt(a)), Infinity);
+      if (Number.isFinite(next)) {
+        const delay = Math.max(0, next - Date.now());
+        timer = delay > 2147483647 ? window.setTimeout(schedule, 2147483647)
+          : window.setTimeout(refreshDue, delay);
+      }
+    };
+    schedule();
+    window.addEventListener("focus", schedule);
+    window.addEventListener("online", schedule);
+    document.addEventListener("visibilitychange", schedule);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener("focus", schedule);
+      window.removeEventListener("online", schedule);
+      document.removeEventListener("visibilitychange", schedule);
+    };
+  }, [accounts, refreshUsage]);
 
   // When the browser/OS signals the network is back, retry usage — but debounced,
   // because Windows fires "online" on every adapter/VPN change, and respecting
