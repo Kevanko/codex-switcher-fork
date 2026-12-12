@@ -19,7 +19,7 @@ import {
 } from "lucide-react";
 import { invokeBackend, pickZcodeCredentialsFile } from "../lib/platform";
 import { colorHex, type AccountLook } from "../lib/accountLooks";
-import { LookIcon, LookPicker } from "./AccountLookPicker";
+import { LookButton, ProfileMark, LookPicker } from "./AccountLookPicker";
 import type { ZcodeAccountInfo, ZcodeEntitlement, ZcodePlanInfo } from "../types";
 
 const ru_en = (ru: boolean, r: string, e: string) => (ru ? r : e);
@@ -157,8 +157,10 @@ export function ZcodePanel({
       setItems(list);
       onAccountsChange?.(list);
       setError(null);
+      return true;
     } catch (e) {
       setError(String(e));
+      return false;
     }
   }, [onAccountsChange]);
 
@@ -166,17 +168,36 @@ export function ZcodePanel({
 
   const run = async (key: string, f: () => Promise<unknown>) => {
     setBusy(key);
+    setNotice(null);
     setError(null);
     try {
       await f();
-      await load();
-      return true;
+      return await load();
     } catch (e) {
-      setError(String(e));
+      // The store may have committed even if the new application did not start.
+      await load();
+      setError(String(e).replace(/^Error: /, ""));
       return false;
     } finally {
       setBusy(null);
     }
+  };
+
+  useEffect(() => {
+    if (!notice) return;
+    const timer = window.setTimeout(() => setNotice(null), 5000);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
+
+  const activate = async (id: string) => {
+    setSelectedId(id);
+    let started = false;
+    const ok = await run(id, async () => {
+      started = await invokeBackend<boolean>("activate_zcode_account", { id });
+    });
+    if (ok) setNotice(started
+      ? ru_en(ru, "Профиль выбран, ZCode запущен.", "Profile selected and ZCode started.")
+      : ru_en(ru, "Профиль выбран. Запусти ZCode вручную.", "Profile selected. Start ZCode manually."));
   };
 
   const search = query.trim().toLocaleLowerCase();
@@ -267,7 +288,7 @@ export function ZcodePanel({
               disabled={menuTarget.is_active || busy !== null}
               onClick={() => {
                 setMenu(null);
-                void run(menuTarget.id, () => invokeBackend("activate_zcode_account", { id: menuTarget.id }));
+                void activate(menuTarget.id);
               }}
             >
               <Zap size={14} /> {menuTarget.is_active ? ru_en(ru, "Активен", "Active") : ru_en(ru, "Переключить", "Switch")}
@@ -370,7 +391,7 @@ export function ZcodePanel({
         </div>
 
         <div className="acc-list">
-          {error && (
+          {error && !selected && (
             <div className="zcode-list-copy is-error" role="alert">
               {error}
             </div>
@@ -386,7 +407,6 @@ export function ZcodePanel({
             </div>
           ) : (
             shown.map((a) => {
-              const dot = a.is_active ? "var(--accent)" : "var(--text-3)";
               const tint = colorHex(looks[a.id]?.color);
               return (
                 <button
@@ -397,6 +417,7 @@ export function ZcodePanel({
                     selected?.id === a.id ? "is-selected" : "",
                     a.is_active ? "is-active-acc" : "",
                   ].join(" ")}
+                  aria-pressed={selected?.id === a.id}
                   data-tier={zcodeTierName(a.entitlement)}
                   data-tinted={tint ? "" : undefined}
                   style={tint ? ({ "--tint": tint } as CSSProperties) : undefined}
@@ -407,16 +428,10 @@ export function ZcodePanel({
                     setMenu({ id: a.id, x: event.clientX, y: event.clientY });
                   }}
                 >
-                  <span className="acc-gutter">
-                    <span
-                      className={"st-dot" + (a.is_active ? " st-dot--pulse" : "")}
-                      style={{ width: 7, height: 7, background: dot, color: dot }}
-                    />
-                  </span>
+                  <ProfileMark look={looks[a.id]} />
                   <span className="acc-main">
                     <span className="acc-top">
-                      <LookIcon icon={looks[a.id]?.icon} color={tint} />
-                      <span className="acc-name">{a.name}</span>
+                      <span className="acc-name">{a.is_active && "✓ "}{a.name}</span>
                       <ZcodeMark entitlement={a.entitlement} />
                     </span>
                     <span className="acc-sub">
@@ -467,21 +482,10 @@ export function ZcodePanel({
               data-tinted={colorHex(looks[selected.id]?.color) ? "" : undefined}
               style={colorHex(looks[selected.id]?.color) ? ({ "--tint": colorHex(looks[selected.id]?.color) } as CSSProperties) : undefined}
             >
-              <div className={"dcard-bar " + (selected.is_active ? "dcard-bar--accent" : "dcard-bar--ok")} />
+              <div className="dcard-bar" />
 
               <div className="dhead">
-                <span
-                  className={"st-dot" + (selected.is_active ? " st-dot--pulse" : "")}
-                  style={{
-                    width: 9,
-                    height: 9,
-                    marginTop: 7,
-                    flexShrink: 0,
-                    background: selected.is_active ? "var(--accent)" : "var(--text-3)",
-                    color: selected.is_active ? "var(--accent)" : "var(--text-3)",
-                  }}
-                />
-
+                <LookButton key={selected.id} look={looks[selected.id]} ru={ru} onChange={next => onLookChange(selected.id, next)} />
                 <div className="dhead-main">
                   <div className="dhead-eyebrow">
                     {selected.is_active
@@ -503,7 +507,6 @@ export function ZcodePanel({
                       />
                     ) : (
                       <>
-                        <LookIcon icon={looks[selected.id]?.icon} size={18} color={colorHex(looks[selected.id]?.color)} />
                         <button type="button" className="dhead-name-btn" onClick={() => setEditingName(true)} title={ru_en(ru, "Переименовать", "Rename")}>
                           <span>{selected.name}</span>
                           <PencilLine size={15} className="edit-pencil" />
@@ -526,13 +529,7 @@ export function ZcodePanel({
                       type="button"
                       className="btn btn--primary btn--md"
                       disabled={busy !== null}
-                      onClick={async () => {
-                        const ok = await run(selected.id, () => invokeBackend("activate_zcode_account", { id: selected.id }));
-                        if (ok) {
-                          setNotice(ru_en(ru, "ZCode перезапущен с новым аккаунтом.", "ZCode restarted with the new account."));
-                          setTimeout(() => setNotice(null), 3000);
-                        }
-                      }}
+                      onClick={() => void activate(selected.id)}
                     >
                       {busy === selected.id ? <Loader2 size={15} className="spin" /> : <Zap size={15} />}
                       {busy === selected.id ? ru_en(ru, "Переключение…", "Switching…") : ru_en(ru, "Переключить", "Switch")}
@@ -542,12 +539,12 @@ export function ZcodePanel({
               </div>
 
               {error && (
-                <div className="banner banner--bad">
+                <div className="banner banner--bad" role="alert">
                   <X size={17} />
                   <div className="banner-txt">{error}</div>
                 </div>
               )}
-              {notice && (
+              {notice && !error && (
                 <div className="banner zcode-notice" role="status">
                   <Check size={17} />
                   <div className="banner-txt">{notice}</div>

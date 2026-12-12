@@ -32,6 +32,15 @@ pub async fn refresh_tray_menu(app: AppHandle) -> Result<(), String> {
     rebuild_tray_menu(&app).map_err(|error| error.to_string())
 }
 
+#[tauri::command]
+pub fn hide_to_tray(app: AppHandle) -> Result<(), String> {
+    let window = app.get_webview_window("main").ok_or("Window missing")?;
+    window.hide().map_err(|error| error.to_string())?;
+    #[cfg(windows)]
+    let _ = tauri::Webview::hide(window.as_ref());
+    Ok(())
+}
+
 pub fn setup_tray(app: &App) -> tauri::Result<()> {
     let menu = build_tray_menu(app.handle())?;
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
@@ -63,11 +72,23 @@ pub fn setup_tray(app: &App) -> tauri::Result<()> {
     if let Some(window) = app.get_webview_window("main") {
         let window_to_hide = window.clone();
         window.on_window_event(move |event| {
+            // WebView2 can keep compositing in a minimized native window.
+            #[cfg(windows)]
+            if matches!(event, WindowEvent::Resized(_) | WindowEvent::Focused(true)) {
+                {
+                    let view: &tauri::Webview = window_to_hide.as_ref();
+                    if window_to_hide.is_minimized().unwrap_or(false) {
+                        let _ = view.hide();
+                    } else if window_to_hide.is_visible().unwrap_or(false) {
+                        let _ = view.show();
+                    }
+                }
+            }
             if let WindowEvent::CloseRequested { api, .. } = event {
                 if TRAY_MODE_ENABLED.load(Ordering::Relaxed) && !FORCE_QUIT.load(Ordering::Relaxed)
                 {
                     api.prevent_close();
-                    let _ = window_to_hide.hide();
+                    let _ = hide_to_tray(window_to_hide.app_handle().clone());
                 }
             }
         });
@@ -153,9 +174,9 @@ fn handle_tray_menu_event(app: &AppHandle, id: &str) {
             let account_id = id.trim_start_matches(TRAY_SWITCH_PREFIX).to_string();
             let app = app.clone();
             tauri::async_runtime::spawn(async move {
-                if switch_account(account_id).await.is_ok() {
+                if switch_account(account_id.clone()).await.is_ok() {
                     let _ = rebuild_tray_menu(&app);
-                    let _ = app.emit("accounts-changed", ());
+                    let _ = app.emit("accounts-changed", account_id);
                     let _ = show_main_window(&app);
                 }
             });
@@ -164,17 +185,24 @@ fn handle_tray_menu_event(app: &AppHandle, id: &str) {
     }
 }
 
-fn show_main_window(app: &AppHandle) -> tauri::Result<()> {
+pub(crate) fn show_main_window(app: &AppHandle) -> tauri::Result<()> {
     if let Some(window) = app.get_webview_window("main") {
         window.show()?;
         window.unminimize()?;
+        #[cfg(windows)]
+        tauri::Webview::show(window.as_ref())?;
         window.set_focus()?;
     }
     Ok(())
 }
 
 fn effective_remaining_percent(account: &StoredAccount) -> Option<i64> {
+    if [StoredAccount::SIGN_IN_ISSUE_KEY, StoredAccount::USAGE_FAILURE_KEY, "deactivated_at"]
+        .iter().any(|key| account.extra.contains_key(*key)) {
+        return None;
+    }
     let usage = account.cached_usage.as_ref()?;
+    let now = chrono::Utc::now().timestamp();
     if usage.error.is_some() || has_no_credits(usage) {
         return None;
     }
@@ -183,15 +211,15 @@ fn effective_remaining_percent(account: &StoredAccount) -> Option<i64> {
     let is_premium = is_premium_plan(account.plan_type.as_deref().or(usage.plan_type.as_deref()));
 
     if is_premium {
-        if let Some(used) = usage.primary_used_percent {
+        if let Some(used) = usage.primary_used_percent.filter(|_| usage.primary_resets_at.map_or(true, |at| at > now)) {
             remaining_windows.push(remaining_from_used(used));
         }
     }
 
-    if let Some(used) = usage.secondary_used_percent {
+    if let Some(used) = usage.secondary_used_percent.filter(|_| usage.secondary_resets_at.map_or(true, |at| at > now)) {
         remaining_windows.push(remaining_from_used(used));
     } else if !is_premium {
-        if let Some(used) = usage.primary_used_percent {
+        if let Some(used) = usage.primary_used_percent.filter(|_| usage.primary_resets_at.map_or(true, |at| at > now)) {
             remaining_windows.push(remaining_from_used(used));
         }
     }

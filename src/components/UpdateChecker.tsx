@@ -149,12 +149,12 @@ export function UpdateChecker({ locale = "en", outlet }: { locale?: Locale; outl
                 </div>
               )}
             </div>
-            <button type="button" className="ui-action-button is-ghost" onClick={dismiss}>
+            <button type="button" className="btn btn--md btn--ghost" onClick={dismiss}>
               {t.later}
             </button>
             <button
               type="button"
-              className="ui-action-button is-primary"
+              className="btn btn--md btn--primary"
               onClick={handleDownloadAndInstall}
               disabled={installing}
             >
@@ -208,10 +208,10 @@ export function UpdateChecker({ locale = "en", outlet }: { locale?: Locale; outl
               </div>
               {restartError && <div role="alert" className="update-toast-detail">{t.restartFailed}</div>}
             </div>
-            <button type="button" className="ui-action-button is-ghost" onClick={dismiss}>
+            <button type="button" className="btn btn--md btn--ghost" onClick={dismiss}>
               {t.later}
             </button>
-            <button type="button" className="ui-action-button is-primary" onClick={handleRelaunch} disabled={restarting}>
+            <button type="button" className="btn btn--md btn--primary" onClick={handleRelaunch} disabled={restarting}>
               {t.restart}
             </button>
           </>
@@ -222,11 +222,11 @@ export function UpdateChecker({ locale = "en", outlet }: { locale?: Locale; outl
             <X size={18} />
             <div style={{ flex: 1, minWidth: 0 }}>
               <div style={{ fontWeight: 600 }}>{t.failed}</div>
-              <div style={{ color: "var(--text-3)", fontSize: "0.84rem" }}>
+              <div style={{ color: "var(--text-3)", fontSize: "calc(13px * var(--fz, 1))" }}>
                 {status.message}
               </div>
             </div>
-            <button type="button" className="ui-action-button is-ghost" onClick={dismiss}>
+            <button type="button" className="btn btn--md btn--ghost" onClick={dismiss}>
               {t.dismiss}
             </button>
           </>

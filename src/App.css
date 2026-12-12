@@ -155,8 +155,11 @@ input, textarea, select { font-family: inherit; }
   /* Re-resolve here: body computes these before .app sets data-font / --fz. */
   font-family: var(--sans);
   font-size: calc(var(--fs) * var(--fz, 1));
-  /* Stacking context so the warp-grid canvas (.bg-fx, z-index:-1) sits above the
-     app background but behind all content. */
+  /* A static grid requires no canvas, animation loop or pointer listeners. */
+  --grid-line: color-mix(in srgb, var(--text-3) 7%, transparent);
+  background-image: linear-gradient(var(--grid-line) 1px, transparent 1px),
+    linear-gradient(90deg, var(--grid-line) 1px, transparent 1px);
+  background-size: 28px 28px;
   isolation: isolate;
 }
 /* Borderless windows spill a few px past every screen edge when maximized, which
@@ -169,15 +172,6 @@ body:has(.app[data-desktop]) { background: transparent; }
 .app[data-desktop]:not(.is-maximized)::after {
   content: ""; position: fixed; inset: 0; z-index: 99; pointer-events: none;
   border: 1px solid var(--border-strong); border-radius: inherit;
-}
-
-/* ── INTERACTIVE GRAVITY-WARP GRID ─────────────────────────────────────────── */
-/* Full-viewport canvas drawn by GravityGrid.tsx. Lives behind all content and
-   shows through the translucent surfaces, replacing the old static CSS grid. */
-.bg-fx {
-  position: fixed; inset: 0; z-index: -1;
-  width: 100%; height: 100%;
-  pointer-events: none;
 }
 
 /* ── TOPBAR ────────────────────────────────────────────────────────────────── */
@@ -334,7 +328,7 @@ body:has(.app[data-desktop]) { background: transparent; }
 .acc-row {
   position: relative;
   display: grid;
-  grid-template-columns: 8px minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: center; gap: 10px;
   min-height: var(--row-h);
   /* Rigid height: in the narrow single-column layout the list is a short flex
@@ -348,16 +342,23 @@ body:has(.app[data-desktop]) { background: transparent; }
   transition: background .12s, border-color .12s;
 }
 .acc-row:hover { background: var(--surface); border-color: var(--border); }
-.acc-row.is-selected { background: var(--surface); border-color: var(--border-2); }
-.acc-row.is-selected::before {
-  content: ""; position: absolute; left: -1px; top: 8px; bottom: 8px; width: 2px;
-  background: var(--accent); border-radius: 2px;
+/* Selection follows the profile. Login state stays on the dot and badge. */
+.acc-row, .dcard, .look-picker {
+  --profile: var(--tint, var(--accent));
+  --profile-edge: color-mix(in oklab, var(--profile) 68%, var(--text));
+  --profile-ink: color-mix(in oklab, var(--profile) 46%, var(--text));
 }
-.acc-row.is-active-acc { background: var(--accent-soft); }
-
-/* The name already identifies the account, so the old initials tile carried no
-   information. The reclaimed column is now a bare status gutter. */
-.acc-gutter { width: 8px; display: grid; place-items: center; flex-shrink: 0; }
+.acc-row:has(.look-tile) { grid-template-columns: 22px minmax(0, 1fr) auto; gap: 8px; }
+.look-tile, .look-trigger {
+  display: inline-grid; place-items: center; flex: none; width: 26px; height: 26px;
+  color: var(--profile-ink); background: transparent; border: 0;
+}
+.look-tile { width: 22px; }
+.look-mark { font: 700 12px/1 var(--sans); }
+.look-trigger { width: 38px; height: 38px; border-radius: 11px; margin-top: 1px; }
+.look-trigger .look-mark { font-size: 17px; }
+.look-trigger:hover { border-color: var(--profile-edge); color: var(--text); }
+.acc-row.is-signin-needed, .dcard.is-signin-needed { --profile: var(--text-3); }
 
 /* Rank insignia, drawn immediately after the name. */
 .acc-mark { flex-shrink: 0; display: inline-flex; line-height: 0; }
@@ -366,58 +367,40 @@ body:has(.app[data-desktop]) { background: transparent; }
 .acc-mark--team { color: var(--tier-team); }
 .acc-mark.is-lapsed { color: var(--text-3); opacity: .7; }
 
-/* "Обводка" — a paid row is outlined in its own metal, and carries a matching
-   left rule. Free rows stay unmarked so the ranked ones read at a glance. */
-.acc-row[data-tier] { border-color: color-mix(in oklab, var(--tier) 30%, transparent); }
-.acc-row[data-tier]::after {
-  content: ""; position: absolute; left: -1px; top: 8px; bottom: 8px; width: 2px;
-  background: var(--tier); border-radius: 2px; opacity: .85;
-}
-.acc-row[data-tier="plus"] { --tier: var(--tier-plus); }
-.acc-row[data-tier="pro"]  { --tier: var(--tier-pro); }
-.acc-row[data-tier="team"] { --tier: var(--tier-team); }
-.acc-row[data-tier]:hover  { border-color: color-mix(in oklab, var(--tier) 52%, transparent); }
-/* Selection outranks tier: its accent rule replaces the metal one. */
-.acc-row.is-selected::after { display: none; }
-
-/* A personal highlight overrides the tier outline: the person chose it, so it
-   is the stronger signal. Selection and the active account still win over both. */
 .acc-row[data-tinted] {
-  border-color: color-mix(in oklab, var(--tint) 34%, transparent);
-  background: color-mix(in oklab, var(--tint) 7%, transparent);
+  background: color-mix(in oklab, var(--profile) 8%, transparent);
+  border-color: color-mix(in oklab, var(--profile) 28%, transparent);
 }
-.acc-row[data-tinted]:hover { border-color: color-mix(in oklab, var(--tint) 55%, transparent); }
-.acc-row[data-tinted]::after {
-  content: ""; position: absolute; left: -1px; top: 8px; bottom: 8px; width: 2px;
-  background: var(--tint); border-radius: 2px; opacity: .95;
+.acc-row[data-tinted]:hover {
+  background: color-mix(in oklab, var(--profile) 13%, var(--surface));
+  border-color: color-mix(in oklab, var(--profile) 52%, transparent);
 }
-.dcard[data-tinted] { border-color: color-mix(in oklab, var(--tint) 30%, transparent); }
+.acc-row.is-dead:not(.is-selected) { opacity: .7; }
+/* Dim identity and decoration only. Keep reset times, quota and active state legible. */
+.acc-row.is-exhausted:not(:hover, :focus-visible, .is-selected) {
+  background: color-mix(in oklab, var(--text) 3%, var(--surface));
+  border-color: color-mix(in oklab, var(--profile) 12%, transparent);
+}
+.acc-row.is-exhausted:not(:hover, :focus-visible, .is-selected)
+  :is(.look-tile, .acc-name, .acc-mark, .acc-mail, .acc-totp, .acc-win-bars) { opacity: .62; }
+.acc-row.is-exhausted:not(:hover, :focus-visible, .is-selected) .acc-sub { opacity: .78; }
+.acc-row.is-selected[aria-pressed="true"] {
+  background: color-mix(in oklab, var(--profile) 21%, var(--surface));
+  border-color: var(--profile-edge);
+  box-shadow: inset 0 0 0 1px var(--profile-edge), 0 0 0 1px color-mix(in oklab, var(--text) 20%, transparent);
+  opacity: 1;
+}
+.acc-row.is-selected::before {
+  content: ""; position: absolute; left: 3px; top: 7px; bottom: 7px;
+  width: 4px; background: var(--profile); border-radius: 4px;
+  box-shadow: 0 0 0 1px color-mix(in oklab, var(--text) 18%, transparent);
+}
+.acc-row.is-selected .acc-sub { color: var(--text-2); }
+.acc-row.is-selected .acc-name { font-weight: 700; }
+.dcard[data-tinted] { border-color: color-mix(in oklab, var(--profile) 48%, var(--border)); }
+.dcard[data-tinted] .dhead { background: linear-gradient(110deg, color-mix(in oklab, var(--profile) 10%, transparent), transparent 82%); }
 
-/* A dead account keeps its crown but loses all colour — it *was* Pro. */
-.acc-row.is-dead { filter: grayscale(1); opacity: .48; }
-.acc-row.is-dead[data-tier] { border-color: var(--border); }
-.acc-row.is-dead:hover { opacity: .72; }
 
-/* State outranks tier outline and personal tint (doubled class = higher
-   specificity). Active = accent colour; selected = neutral high-contrast ring
-   and a thick left rule, so the two never read as the same thing. */
-.acc-row.acc-row.is-active-acc {
-  background: color-mix(in oklab, var(--accent) 14%, var(--surface));
-  border-color: color-mix(in oklab, var(--accent) 55%, transparent);
-}
-.acc-row.acc-row.is-selected {
-  background: var(--surface-3);
-  border-color: var(--border-strong);
-  box-shadow: 0 0 0 1px var(--border-strong), var(--shadow);
-}
-.acc-row.acc-row.is-active-acc.is-selected {
-  background: color-mix(in oklab, var(--accent) 20%, var(--surface));
-  border-color: var(--accent);
-  box-shadow: 0 0 0 1px var(--accent), var(--shadow);
-}
-.acc-row.is-selected .acc-sub { color: var(--text); }
-.acc-row.acc-row.is-selected::before { left: -1px; top: 6px; bottom: 6px; width: 4px; background: var(--text); }
-.acc-row.is-selected .acc-name { color: var(--text); }
 .acc-active-tag {
   flex-shrink: 0; font-family: var(--mono); font-size: calc(10.5px * var(--fz, 1)); font-weight: 600;
   letter-spacing: .06em; text-transform: uppercase; line-height: 1;
@@ -429,8 +412,18 @@ body:has(.app[data-desktop]) { background: transparent; }
   text-align: right; text-wrap: balance;
 }
 
-.acc-main { min-width: 0; display: flex; flex-direction: column; gap: 3px; }
-.acc-top { display: flex; align-items: center; gap: 6px; }
+.acc-main { container: account-name / inline-size; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.acc-active-tag > svg { display: none; }
+@container account-name (max-width: 215px) {
+  .acc-active-tag { padding: 2px; }
+  .acc-active-tag > svg { display: block; }
+  .acc-active-tag > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+}
+.acc-top { display: flex; align-items: center; gap: 4px; }
+@container account-name (max-width: 175px) {
+  .acc-top .acc-totp svg { display: none; }
+  .acc-top .acc-name { letter-spacing: -.02em; }
+}
 .acc-name { font-weight: 600; font-size: calc(13.5px * var(--fz, 1)); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .acc-right { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; min-width: 50px; }
 .acc-pct { font-family: var(--mono); font-size: calc(11.5px * var(--fz, 1)); font-weight: 600; }
@@ -438,14 +431,14 @@ body:has(.app[data-desktop]) { background: transparent; }
 /* One labelled line per quota window. Label · bar · % in a fixed grid so the
    bars line up down the list and two windows still fit a 60px row. */
 .acc-wins { display: flex; flex-direction: column; gap: 4px; }
-.acc-win { display: grid; grid-template-columns: 3ch 38px 5ch 8ch; align-items: center; gap: 6px; }
+.acc-win { display: grid; grid-template-columns: 3.3ch 38px 4.6ch 8ch; align-items: center; gap: 4px; }
 .acc-win-l { font-family: var(--mono); font-size: calc(10.5px * var(--fz, 1)); color: var(--text-3); text-align: right; }
 .acc-win-m { height: 4px; }
 .acc-win-p { font-family: var(--mono); font-size: calc(11px * var(--fz, 1)); font-weight: 600; text-align: right; }
 .acc-right .acc-pct { display: none; }
 .app[data-density="compact"] .acc-right .acc-pct { display: block; }
 .app[data-density="compact"] .acc-wins { display: none; }
-.app[data-density="detailed"] .acc-win { grid-template-columns: 3ch minmax(38px, 72px) 5ch 8ch; }
+.app[data-density="detailed"] .acc-win { grid-template-columns: 3.3ch 42px 4.6ch 8ch; }
 .acc-sub { font-family: var(--mono); font-size: calc(11.5px * var(--fz, 1)); color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
 /* density variants */
@@ -467,7 +460,7 @@ body:has(.app[data-desktop]) { background: transparent; }
 .app[data-density="comfortable"] { --row-h: 60px; }
 
 .acc-extra { display: none; }
-/* Compact is the dense-but-informative mode: plan, next reset and last use under the email. */
+/* Detailed rows include plan, next reset and last use. */
 
 .app[data-density="detailed"] { --row-h: 84px; }
 .app[data-density="detailed"] .workbench { grid-template-columns: minmax(320px, 420px) 1fr; }
@@ -498,15 +491,11 @@ body:has(.app[data-desktop]) { background: transparent; }
   border: 1px solid var(--border); border-radius: var(--r-lg);
   background: var(--surface); box-shadow: var(--shadow); overflow: hidden;
 }
-.dcard-bar { height: 3px; }
-.dcard-bar--accent { background: var(--accent); }
-.dcard-bar--ok { background: var(--ok); }
-.dcard-bar--warn { background: var(--warn); }
-.dcard-bar--bad { background: var(--bad); }
+.dcard-bar { height: 3px; background: var(--profile); }
 
 .dhead { padding: 18px 20px 14px; display: flex; gap: 14px; align-items: flex-start; }
 .dhead-name-row { display: flex; align-items: center; gap: 9px; min-width: 0; }
-.dcard.is-dead { filter: grayscale(1); opacity: .62; }
+.dcard.is-dead .dbody { opacity: .8; }
 .dhead-id {
   width: 50px; height: 50px; border-radius: var(--r-md);
   display: grid; place-items: center; flex: 0 0 auto;
@@ -632,8 +621,6 @@ body:has(.app[data-desktop]) { background: transparent; }
 /* ── STATUS DOT ────────────────────────────────────────────────────────────── */
 .st-dot { display: inline-block; border-radius: 50%; flex: 0 0 auto; }
 /* Opacity only: composited on the GPU, no repaint (a box-shadow pulse repainted every frame). */
-.st-dot--pulse { animation: st-pulse 2.4s ease-in-out infinite; }
-@keyframes st-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .45; } }
 
 /* ── METER ─────────────────────────────────────────────────────────────────── */
 .meter { display: block; width: 100%; background: var(--surface-3); border-radius: 20px; overflow: hidden; }
@@ -672,7 +659,7 @@ body:has(.app[data-desktop]) { background: transparent; }
 .btn--full { width: 100%; }
 .btn:hover { border-color: var(--border-strong); background: var(--surface-2); }
 .btn--primary { background: var(--accent); border-color: transparent; color: var(--accent-contrast, #fff); }
-.btn--primary:hover { background: color-mix(in oklab, var(--accent) 88%, black); }
+.btn--primary:hover { background: color-mix(in oklab, var(--accent) 92%, white); }
 .btn--ghost { background: transparent; border-color: var(--border); }
 .btn--ghost:hover { background: var(--surface-2); }
 .btn--danger { color: var(--bad); border-color: color-mix(in oklab, var(--bad) 36%, transparent); background: transparent; }
@@ -820,33 +807,27 @@ dialog.add-account-panel::backdrop {
 .add-account-panel { max-height: 90vh; }
 .add-account-tabs { display: flex; gap: 4px; margin-bottom: 2px; }
 
-/* ── COMPAT CLASSES for AddAccountModal / UpdateChecker ─────────────────────── */
-.ui-action-button {
-  display: inline-flex; align-items: center; justify-content: center; gap: 7px;
-  height: 34px; padding: 0 13px;
-  border: 1px solid var(--border-2); border-radius: var(--r-sm);
-  background: var(--surface); color: var(--text);
-  font-size: calc(12.5px * var(--fz, 1)); font-weight: 500; transition: color .12s, background-color .12s, border-color .12s; white-space: nowrap;
-  cursor: pointer; font-family: var(--sans);
+/* Keep progress visible without changing the height of the filter bar. */
+.refresh-progress {
+  display: grid; gap: 3px; min-width: 52px;
+  color: var(--text); font: 600 calc(11px * var(--fz, 1)) var(--mono);
+  text-align: center; font-variant-numeric: tabular-nums;
 }
-.ui-action-button:hover { border-color: var(--border-strong); background: var(--surface-2); }
-.ui-action-button.is-primary { background: var(--accent); border-color: transparent; color: var(--accent-contrast, #fff); }
-.ui-action-button.is-primary:hover { background: color-mix(in oklab, var(--accent) 88%, black); }
-.ui-action-button.is-ghost { background: transparent; }
-.ui-action-button.is-ghost:hover { background: var(--surface-2); }
-.ui-action-button:disabled { opacity: .4; pointer-events: none; }
+.refresh-progress progress {
+  appearance: none; width: 100%; height: 3px; border: 0;
+  background: var(--surface-2); border-radius: 2px; overflow: hidden;
+}
+.refresh-progress progress::-webkit-progress-bar { background: var(--surface-2); }
+.refresh-progress progress::-webkit-progress-value { background: var(--accent); }
+.refresh-progress progress::-moz-progress-bar { background: var(--accent); }
+.transfer-options summary {
+  cursor: pointer; color: var(--text-2); font-weight: 600; padding-block: 6px;
+}
+.transfer-options summary:focus-visible { outline: 2px solid var(--accent); }
+.transfer-options .setting-hint { margin-bottom: 8px; }
+.settings-actions-grid .btn { height: auto; min-height: 34px; padding-block: 6px; }
+.settings-actions-grid .btn svg { flex: none; }
 
-.ui-icon-button {
-  display: inline-grid; place-items: center;
-  width: 34px; height: 34px;
-  border: 1px solid var(--border); border-radius: var(--r-sm);
-  background: transparent; color: var(--text-2); transition: color .12s, background-color .12s, border-color .12s; cursor: pointer;
-}
-.ui-icon-button:hover { color: var(--text); background: var(--surface-2); border-color: var(--border-2); }
-.ui-icon-button.is-danger:hover { color: var(--bad); border-color: color-mix(in oklab, var(--bad) 36%, transparent); background: color-mix(in oklab, var(--bad) 10%, transparent); }
-/* Refreshing: highlight in the accent colour and keep the spinner crisp. */
-.ui-icon-button.is-busy { color: var(--accent); border-color: color-mix(in oklab, var(--accent) 40%, transparent); background: color-mix(in oklab, var(--accent) 10%, transparent); opacity: 1; }
-.ui-icon-button.is-busy:disabled { cursor: progress; }
 .btn.is-busy { color: var(--accent); opacity: 1; cursor: progress; }
 .btn.is-busy:disabled { opacity: 1; }
 
@@ -949,8 +930,6 @@ dialog.add-account-panel::backdrop {
 /* ── ANIMATIONS ────────────────────────────────────────────────────────────── */
 @keyframes spin { to { transform: rotate(360deg); } }
 .spin { animation: spin .9s linear infinite; }
-@keyframes pulse-soft { 0%, 100% { opacity: 1; } 50% { opacity: .45; } }
-.pulse-soft { animation: pulse-soft 2s ease-in-out infinite; }
 
 /* ── RESPONSIVE ────────────────────────────────────────────────────────────── */
 @media (min-width: 761px) and (max-width: 1020px) {
@@ -991,7 +970,8 @@ dialog.add-account-panel::backdrop {
 /* ── CONTEXT MENU ──────────────────────────────────────────────────────────── */
 .ctx-scrim { position: fixed; inset: 0; z-index: 900; }
 .ctx {
-  position: fixed; z-index: 901; min-width: 196px; padding: 5px;
+  position: fixed; z-index: 901; width: min(308px, calc(100vw - 16px)); padding: 6px;
+  max-height: calc(100vh - 16px); overflow-y: auto; overscroll-behavior: contain;
   border: 1px solid var(--border-2); border-radius: var(--r-md);
   background: var(--surface); box-shadow: var(--shadow);
   display: flex; flex-direction: column; gap: 1px;
@@ -1011,20 +991,41 @@ dialog.add-account-panel::backdrop {
   padding: 5px 9px 7px; font-family: var(--mono); font-size: calc(10.5px * var(--fz, 1));
   color: var(--text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
-.ctx-swatches { display: grid; grid-template-columns: repeat(8, 1fr); gap: 4px; padding: 0 9px 6px; }
+.ctx > * { flex-shrink: 0; }
+.look-popover {
+  position: fixed; inset: auto; margin: 0; padding: 6px;
+  width: min(308px, calc(100vw - 16px)); max-height: calc(100vh - 16px);
+  border: 1px solid var(--border-2); border-radius: var(--r-md);
+  background: var(--surface); color: var(--text); box-shadow: var(--shadow);
+}
+.look-picker { padding: 4px 6px 6px; display: grid; gap: 9px; font-size: calc(12px * var(--fz, 1)); }
+.look-heading, .look-heading button, .look-custom label { display: flex; align-items: center; gap: 6px; }
+.look-heading { justify-content: space-between; font-weight: 600; }
+.look-heading button { font-size: .92em; color: var(--text-2); padding: 4px; }
+.look-heading button:disabled { opacity: .45; }
+.ctx-swatches, .ctx-glyphs { display: grid; grid-template-columns: repeat(8, minmax(0, 1fr)); gap: 4px; }
+.ctx-swatch, .ctx-glyph { display: grid; place-items: center; height: 29px; padding: 0; }
 .ctx-swatch {
-  height: 17px; border-radius: 5px; border: 1px solid transparent;
-  box-shadow: inset 0 0 0 1px rgba(0,0,0,.28);
+  border-radius: 50%; width: 23px; height: 23px; margin: 2px auto;
+  color: #141622; box-shadow: inset 0 0 0 1px #0002;
 }
-.ctx-swatch:hover { border-color: var(--text-3); }
-.ctx-swatch.is-active { border-color: var(--text); box-shadow: inset 0 0 0 1px rgba(0,0,0,.28), 0 0 0 1px var(--surface); }
-.ctx-glyphs { display: grid; grid-template-columns: repeat(8, 1fr); gap: 3px; padding: 0 9px 7px; }
-.ctx-glyph {
-  height: 24px; display: grid; place-items: center;
-  border-radius: 5px; border: 1px solid transparent; color: var(--text-3);
-}
+.ctx-swatch:hover, .ctx-swatch[aria-pressed=true] { outline: 2px solid var(--text); outline-offset: 2px; }
+.ctx-glyph { border-radius: 7px; border: 1px solid transparent; color: var(--text-2); }
 .ctx-glyph:hover { background: var(--surface-2); color: var(--text); }
-.ctx-glyph.is-active { border-color: var(--border-strong); background: var(--surface-3); color: var(--text); }
+.ctx-glyph[aria-pressed=true] {
+  border-color: var(--profile-edge); color: var(--profile-ink);
+  background: color-mix(in oklab, var(--profile) 18%, var(--surface));
+}
+.look-custom { display: grid; grid-template-columns: 40% 1fr; gap: 6px; }
+.look-custom label, .look-custom input[type=text] {
+  border: 1px solid var(--border-2); background: var(--surface-2); color: var(--text);
+  border-radius: 7px; padding: 5px 7px; font: 500 12px var(--sans); min-width: 0;
+}
+.look-custom label { cursor: pointer; }
+.look-custom input[type=color] { padding: 0; background: transparent; border: 0; width: 20px; height: 20px; cursor: pointer; }
+.look-custom input::-webkit-color-swatch-wrapper { padding: 0; }
+.look-custom input::-webkit-color-swatch { border-radius: 5px; border: 1px solid var(--border-strong); }
+.look-custom input[aria-invalid=true] { border-color: var(--bad); }
 
 /* ── SHARE MODAL ───────────────────────────────────────────────────────────── */
 .share-giveaway {
@@ -1059,15 +1060,6 @@ dialog.add-account-panel::backdrop {
 .reset-line--lg { height: 3px; margin-top: 4px; }
 .app[data-density="compact"] .reset-line { display: none; }
 
-/* Accounts without a subscription sit back: darker, calmer, no shimmer. */
-/* Free rows: the name stays bright, everything around it recedes. */
-.acc-row.is-free:not(.is-selected):not(.is-active-acc) .acc-sub,
-.acc-row.is-free:not(.is-selected):not(.is-active-acc) .acc-right,
-.acc-row.is-free:not(.is-selected):not(.is-active-acc) .acc-gutter,
-.acc-row.is-free:not(.is-selected):not(.is-active-acc) .acc-extra { opacity: .55; filter: saturate(.5); }
-.acc-row.is-free:not(.is-selected):not(.is-active-acc) .acc-name { color: var(--text); }
-.acc-row.is-free:not(.is-selected):not(.is-active-acc):hover .acc-sub,
-.acc-row.is-free:not(.is-selected):not(.is-active-acc):hover .acc-right { opacity: .9; filter: none; }
 .acc-row.is-free .meter-fill::after { display: none; }
 
 @media (prefers-reduced-motion: reduce) {
@@ -1094,23 +1086,15 @@ dialog.add-account-panel::backdrop {
 .acc-mail { display: inline-flex; align-items: center; flex-shrink: 0; color: var(--ok); opacity: .9; }
 .tag--ok { color: var(--ok); border-color: color-mix(in oklab, var(--ok) 40%, transparent); background: color-mix(in oklab, var(--ok) 12%, transparent); }
 
-/* Name colour tracks what is usable; a fully shut account burns red. */
-.acc-name--ok { color: color-mix(in oklab, var(--ok) 62%, var(--text)); }
-.acc-name--warn { color: var(--warn); }
-.acc-name--bad { color: var(--bad); }
-.acc-row.acc-row.is-selected .acc-name.acc-name--ok { color: color-mix(in oklab, var(--ok) 62%, var(--text)); }
-.acc-row.acc-row.is-selected .acc-name.acc-name--warn { color: var(--warn); }
-.acc-row.acc-row.is-selected .acc-name.acc-name--bad { color: var(--bad); }
-.acc-win.is-blocked .meter { background: color-mix(in oklab, var(--bad) 16%, var(--surface-3)); }
-.meter-fill.is-burning { box-shadow: 0 0 6px 0 color-mix(in oklab, var(--bad) 55%, transparent); }
-.meter-fill.is-burning::after { display: none; }
-@keyframes burn { 0%, 100% { box-shadow: 0 0 0 0 transparent; opacity: .85; } 50% { box-shadow: 0 0 8px 0 color-mix(in oklab, var(--bad) 70%, transparent); opacity: 1; } }
+/* Subscription identity is independent from remaining quota. */
+[data-theme="dark"] [data-paid="true"] { color: color-mix(in oklab, var(--accent) 54%, white); }
+[data-theme="light"] [data-paid="true"] { color: color-mix(in oklab, var(--accent) 64%, black); }
+
 .limit-blocked { margin-top: 4px; font-size: calc(11.5px * var(--fz, 1)); color: var(--bad); font-family: var(--mono); }
 
 html[data-idle="1"] .meter-fill::after { animation: none; opacity: 0; }
 
 .acc-win-r { font-family: var(--mono); font-size: calc(10.5px * var(--fz, 1)); color: var(--text-2); white-space: nowrap; text-align: left; }
-.acc-win.is-blocked .acc-win-r { color: var(--bad); }
 
 .acc-reset { display: inline-flex; align-items: center; gap: 2px; flex-shrink: 0; font-family: var(--mono); font-size: calc(10.5px * var(--fz, 1)); font-weight: 600; color: var(--text-3); }
 .acc-reset.is-ready { color: var(--ok); }
@@ -1125,7 +1109,7 @@ html[data-idle="1"] .meter-fill::after { animation: none; opacity: 0; }
 .acc-row.is-deactivated .acc-right { opacity: .7; }
 .acc-closed { display: inline-flex; align-items: center; gap: 3px; flex-shrink: 0; font-family: var(--mono); font-size: calc(10px * var(--fz, 1)); font-weight: 600; letter-spacing: .04em; color: var(--closed); border: 1px solid color-mix(in oklab, var(--closed) 45%, transparent); border-radius: 4px; padding: 1px 5px; }
 .acc-row.is-signin-needed :is(.acc-name, .acc-sub, .acc-mark) { color: var(--text-2); }
-.acc-row.is-signin-needed .acc-active-tag { color: var(--text-2); }
+.acc-row.is-signin-needed .acc-active-tag { background: var(--surface-3); color: var(--text-2); }
 .acc-signin-key { display: inline-flex; flex: none; color: var(--warn); }
 .acc-totp { display: inline-flex; align-items: center; gap: 3px; flex: none; color: var(--authenticator); font: 600 calc(10px * var(--fz, 1)) var(--mono); }
 .tag--2fa { color: var(--authenticator); border-color: color-mix(in oklab, var(--authenticator) 42%, transparent); background: color-mix(in oklab, var(--authenticator) 12%, transparent); }
@@ -1160,7 +1144,7 @@ html[data-idle="1"] .meter-fill::after { animation: none; opacity: 0; }
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
 @media (prefers-reduced-motion: reduce) {
-  .fade-up, .toast, .config-panel, .panel, .st-dot--pulse, .pulse-soft, .spin { animation: none; }
+  .fade-up, .toast, .config-panel, .panel, .spin { animation: none; }
   .app *, .app *::before, .app *::after { transition-duration: 0s !important; }
 }
 

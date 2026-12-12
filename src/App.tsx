@@ -61,7 +61,6 @@ import { LogicalSize } from "@tauri-apps/api/dpi";
 import { type SignInDetails, AccountDetailPanel } from "./components/AccountDetailPanel";
 import { getAccountFault, isAccountDead, getVisibleLimitWindows } from "./lib/usageModel";
 import { getPlanVisual } from "./lib/accountVisuals";
-import { GravityGrid } from "./components/GravityGrid";
 import {
   Terminal,
   Bot,
@@ -276,7 +275,7 @@ function App() {
   const updateAccountLook = useCallback((accountId: string, next: AccountLook) => {
     setAccountLooks((prev) => {
       const merged = { ...prev };
-      if (next.color || next.icon) merged[accountId] = next;
+      if (next.color || next.icon || next.mark) merged[accountId] = next;
       else delete merged[accountId];
       saveAccountLooks(merged);
       return merged;
@@ -330,11 +329,14 @@ function App() {
     }
   }, [share, removeAccountAndSession]);
 
+  const [refreshProgress, setRefreshProgress] = useState({ done: 0, total: 0 });
   const [refreshingAll, setRefreshingAll] = useState(false);
   const handleRefreshAll = async () => {
     setRefreshingAll(true);
     try {
-      const s = await refreshUsage(accounts.filter((a) => a.provider === activeProvider));
+      const s = await refreshUsage(accounts.filter((a) => a.provider === activeProvider), {
+        onProgress: (done, total) => setRefreshProgress({ done, total }),
+      });
       const ru = resolvedLanguage === "ru";
       if (s.total === 0) showWarmupToast(ru ? "Нечего обновлять: аккаунты этой вкладки обновляются при переключении или стоят в паузе после 429" : "Nothing to refresh: these accounts update on switch or are cooling down after a 429");
       else if (s.ok === s.total) showWarmupToast(t.toast.refreshed);
@@ -342,7 +344,7 @@ function App() {
         ? `Обновлено ${s.ok} из ${s.total}` + (s.cached ? `, устарел вход: ${s.cached}` : "") + (s.rateLimited ? `, 429: ${s.rateLimited}` : "") + (s.failed ? `, ошибка: ${s.failed}` : "")
         : `Refreshed ${s.ok} of ${s.total}` + (s.cached ? `, sign-in aged out: ${s.cached}` : "") + (s.rateLimited ? `, 429: ${s.rateLimited}` : "") + (s.failed ? `, failed: ${s.failed}` : ""), s.ok === 0, 5000);
     } catch { showWarmupToast(t.toast.refreshFailed, true); }
-    finally { setRefreshingAll(false); }
+    finally { setRefreshingAll(false); setRefreshProgress({ done: 0, total: 0 }); }
   };
 
   // Every account of the current tab as one JSON a friend can paste back in.
@@ -509,7 +511,7 @@ function App() {
       claudeFileStatusRef.current = status;
     };
     void check();
-    const id = window.setInterval(() => { void check(); }, 60_000);
+    const id = window.setInterval(() => { if (!document.hidden && document.hasFocus()) void check(); }, 60_000);
     const onFocus = () => { void check(); };
     window.addEventListener("focus", onFocus);
     return () => {
@@ -534,7 +536,7 @@ function App() {
       codexFileStatusRef.current = status;
     };
     void check();
-    const id = window.setInterval(() => { void check(); }, 60_000);
+    const id = window.setInterval(() => { if (!document.hidden && document.hasFocus()) void check(); }, 60_000);
     const onFocus = () => { void check(); };
     window.addEventListener("focus", onFocus);
     return () => {
@@ -598,8 +600,6 @@ function App() {
     try {
       setSwitchingId(accountId);
       await switchAccount(accountId);
-      // Fresh figures for the new active account instead of the stale "switch to it" banner.
-      if (provider === "codex") void refreshSingleUsage(accountId).catch(() => {});
       if (provider === "claude") {
         showWarmupToast(
           locale_label(
@@ -833,7 +833,7 @@ function App() {
     if (statusFilter === "all") return filteredAccounts;
     return filteredAccounts.filter((a) => {
       const s = getRowStatus(a);
-      if (statusFilter === "ready") return s === "ready" || (a.is_active && !needsCodexSignIn(a));
+      if (statusFilter === "ready") return s === "ready";
       if (statusFilter === "limit") return s === "limit";
       if (statusFilter === "error") return s === "error";
       return true;
@@ -910,7 +910,6 @@ function App() {
         return !needsCodexSignIn(a) && r !== null && r <= NEAR_LIMIT_REMAINING_THRESHOLD;
       }).length,
       availableCount: prov.filter((a) => {
-        if (a.provider === "claude") return true;
         if (getRowStatus(a) === "error") return false;
         const r = getRemainingPercent(a);
         return r === null || r > 0;
@@ -940,9 +939,6 @@ function App() {
 
   return (
     <div className={"app" + (isWindowMaximized ? " is-maximized" : "")} data-desktop={isTauriRuntime() ? "" : undefined} data-theme={themeMode} data-palette={palette} data-font={fontPreset} data-density={cardDensity} style={shellStyle}>
-      {/* Interactive gravity-warp grid background */}
-      <GravityGrid theme={themeMode} accent={accentTheme.accent} />
-
       {/* Tauri resize handles */}
       {currentWindow && !isMacOs && !isWindowMaximized && ([
         ["North", "resize-handle is-n"], ["South", "resize-handle is-s"],
@@ -1035,7 +1031,7 @@ function App() {
           {!isMacOs && currentWindow && (
             <div className="win-controls">
               <button type="button" className="wc-btn" title={locale_label("Свернуть", "Minimize", resolvedLanguage)}
-                onClick={() => { if (trayModeEnabled) void currentWindow.hide(); else void currentWindow.minimize(); }}>
+                onClick={() => { if (trayModeEnabled) void invokeBackend("hide_to_tray").catch(() => currentWindow.minimize()); else void currentWindow.minimize(); }}>
                 <Minus size={14} />
               </button>
               <button type="button" className="wc-btn" title={isWindowMaximized ? locale_label("Восстановить", "Restore", resolvedLanguage) : locale_label("Развернуть", "Maximize", resolvedLanguage)}
@@ -1052,7 +1048,7 @@ function App() {
 
       {/* ── Workbench ──────────────────────────────────────────────────────── */}
       {tabView === "gateway" ? (
-        <ClaudeTokenPanel language={resolvedLanguage === "ru" ? "ru" : "en"} backupRevision={backupRevision} onTokensChange={setClaudeTokens} />
+        <ClaudeTokenPanel looks={accountLooks} onLookChange={updateAccountLook} language={resolvedLanguage === "ru" ? "ru" : "en"} backupRevision={backupRevision} onTokensChange={setClaudeTokens} />
       ) : tabView === "zai" ? (
         <ZcodePanel
           backupRevision={backupRevision}
@@ -1074,6 +1070,13 @@ function App() {
                 value={accountSearchQuery}
                 onChange={(e) => startTransition(() => setAccountSearchQuery(e.target.value))}
               />
+              {refreshingAll && refreshProgress.total > 0 && (
+                <span className="refresh-progress" role="status" aria-live="polite">
+                  {refreshProgress.done} / {refreshProgress.total}
+                  <progress value={refreshProgress.done} max={refreshProgress.total}
+                    aria-label={locale_label("Обновление аккаунтов", "Refreshing accounts", resolvedLanguage)} />
+                </span>
+              )}
               {accountSearchQuery
                 ? <button type="button" className="icon-btn icon-btn--xs" onClick={() => setAccountSearchQuery("")}><X size={12} /></button>
                 : <kbd>/</kbd>
@@ -1118,7 +1121,7 @@ function App() {
               background: "color-mix(in oklab, var(--warn) 13%, transparent)",
               borderBottom: "1px solid color-mix(in oklab, var(--warn) 33%, transparent)",
               color: "var(--warn)",
-              fontFamily: "var(--mono)", fontSize: 12,
+              fontFamily: "var(--mono)", fontSize: "calc(12px * var(--fz, 1))",
             }}>
               <WifiOff size={14} style={{ flexShrink: 0 }} />
               <span>{resolvedLanguage === "ru" ? "Ожидание подключения к сети…" : "Waiting for network connection…"}</span>
@@ -1127,17 +1130,17 @@ function App() {
 
           <div className="acc-list">
             {loading && accounts.length === 0 ? (
-              <div style={{ padding: "32px 16px", textAlign: "center", color: "var(--text-3)", fontFamily: "var(--mono)", fontSize: 12 }}>
+              <div style={{ padding: "32px 16px", textAlign: "center", color: "var(--text-3)", fontFamily: "var(--mono)", fontSize: "calc(12px * var(--fz, 1))" }}>
                 <Loader2 size={20} className="spin" style={{ marginBottom: 8 }} />
                 <div>{t.states.loadingAccounts}</div>
               </div>
             ) : error ? (
-              <div style={{ padding: "24px 16px", textAlign: "center", color: "var(--bad)", fontFamily: "var(--mono)", fontSize: 12 }}>
+              <div style={{ padding: "24px 16px", textAlign: "center", color: "var(--bad)", fontFamily: "var(--mono)", fontSize: "calc(12px * var(--fz, 1))" }}>
                 <AlertTriangle size={20} style={{ marginBottom: 8 }} />
                 <div>{isBackendUnavailable ? t.states.backendDisconnected : error}</div>
               </div>
             ) : sortedListAccounts.length === 0 ? (
-              <div style={{ padding: "32px 16px", textAlign: "center", color: "var(--text-3)", fontFamily: "var(--mono)", fontSize: 12 }}>
+              <div style={{ padding: "32px 16px", textAlign: "center", color: "var(--text-3)", fontFamily: "var(--mono)", fontSize: "calc(12px * var(--fz, 1))" }}>
                 {accounts.filter((a) => a.provider === activeProvider).length === 0
                   ? locale_label("нет аккаунтов", "no accounts", resolvedLanguage)
                   : locale_label("ничего не найдено", "no results", resolvedLanguage)
@@ -1172,6 +1175,7 @@ function App() {
               key={effectiveSelectedAccount.id}
               account={effectiveSelectedAccount}
               look={accountLooks[effectiveSelectedAccount.id]}
+              onLookChange={next => updateAccountLook(effectiveSelectedAccount.id, next)}
               masked={hideAllEmails || maskedAccounts.has(effectiveSelectedAccount.id)}
               onToggleMask={() => toggleMask(effectiveSelectedAccount.id)}
               onCopyEmail={() => copyAccountEmail(effectiveSelectedAccount)}
@@ -1401,7 +1405,7 @@ function App() {
               </span>
               <button
                 type="button"
-                className="ui-action-button"
+                className="btn btn--md"
                 style={{ flexShrink: 0 }}
                 onClick={() => {
                   setCodexUnknownToast(false);
@@ -1432,7 +1436,7 @@ function App() {
               {activeClaudeName && (
                 <button
                   type="button"
-                  className="ui-action-button"
+                  className="btn btn--md"
                   style={{ flexShrink: 0 }}
                   onClick={() => {
                     setClaudeUnknownToast(false);
@@ -1444,7 +1448,7 @@ function App() {
               )}
               <button
                 type="button"
-                className="ui-action-button is-ghost"
+                className="btn btn--md btn--ghost"
                 style={{ flexShrink: 0 }}
                 onClick={() => { setClaudeUnknownToast(false); setAddProvider("claude"); setActiveProvider("claude"); }}
               >

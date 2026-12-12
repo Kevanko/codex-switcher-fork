@@ -242,25 +242,8 @@ export function SettingsPanel({
             </button>
           </div>
 
-          {/* Account management */}
           <div className="setting">
-            <div className="setting-label">{t.settings.accountManagement}</div>
-            <div className="setting-hint">{t.settings.accountHint}</div>
-            <div className="settings-actions-grid">
-              <button type="button" className="btn btn--ghost btn--md" onClick={onExportSlim} disabled={!hasCodexAccounts}>
-                <Download size={14} /> {t.settings.exportSlim}
-              </button>
-              <button type="button" className="btn btn--ghost btn--md" onClick={onOpenImportSlim}>
-                <Upload size={14} /> {t.settings.importSlim}
-              </button>
-              {copyAccountsLabel && <button type="button" className="btn btn--ghost btn--md" onClick={onCopyAccounts}>
-                <Copy size={14} /> {copyAccountsLabel}
-              </button>}
-            </div>
-          </div>
-
-          <div className="setting">
-            <div className="setting-label">{ru ? "Резервные копии" : "Backups"}</div>
+            <div className="setting-label">{ru ? "Перенос на другой ПК" : "Move to another computer"}</div>
             <div className="setting-hint">
               {ru ? "Файл для переноса на другой ПК включает аккаунты, сохранённые пароли и ключи 2FA."
                 : "The file for moving to another PC includes accounts, saved passwords, and 2FA keys."}
@@ -282,6 +265,28 @@ export function SettingsPanel({
             </div>
             <div className="setting-label backup-heading">{ru ? "Локальные снимки" : "Local snapshots"}</div>
             <BackupsList ru={ru} onRestored={onBackupsRestored} onToast={onToast} />
+          </div>
+
+          <div className="setting">
+            <div className="setting-label">{ru ? "Передача аккаунта" : "Share an account"}</div>
+            <div className="setting-hint">{ru
+              ? "Для одного профиля открой его карточку и нажми «Передать аккаунт». Там можно выбрать, какие данные включить."
+              : "Open a profile and choose Share account to select which details to include."}</div>
+            <details className="transfer-options">
+              <summary>{ru ? "Дополнительно · текст и JSON" : "Advanced · text and JSON"}</summary>
+            <div className="setting-hint">{t.settings.accountHint}</div>
+            <div className="settings-actions-grid">
+              <button type="button" className="btn btn--ghost btn--md" onClick={onExportSlim} disabled={!hasCodexAccounts}>
+                <Download size={14} /> {t.settings.exportSlim}
+              </button>
+              <button type="button" className="btn btn--ghost btn--md" onClick={onOpenImportSlim}>
+                <Upload size={14} /> {t.settings.importSlim}
+              </button>
+              {copyAccountsLabel && <button type="button" className="btn btn--ghost btn--md" onClick={onCopyAccounts}>
+                <Copy size={14} /> {copyAccountsLabel}
+              </button>}
+            </div>
+            </details>
           </div>
 
           {/* Diagnostics */}

@@ -22,7 +22,8 @@ export function getUsageRemaining(usedPercent: number | null | undefined): numbe
 
 export function getVisibleLimitWindows(account: AccountWithUsage): VisibleLimitWindow[] {
   const usage = account.usage;
-  if (!usage || usage.error) return [];
+  if (!usage || usage.error || account.deactivated || account.last_sign_in_issue ||
+      (account.provider === "codex" && usage.from_cache)) return [];
 
   const isPremiumPlan = getPlanVisual(account).premium;
   const windows: VisibleLimitWindow[] = [];
@@ -55,12 +56,9 @@ export function getVisibleLimitWindows(account: AccountWithUsage): VisibleLimitW
     });
   }
 
-  // A window whose reset time has passed is full again, whatever the last
-  // snapshot said — otherwise a parked account sat at "0%" long after reset.
+  // A passed reset is not proof of available quota.
   const nowSec = Date.now() / 1000;
-  return windows.map((w) =>
-    w.resetsAt && w.resetsAt <= nowSec ? { ...w, usedPercent: 0, resetsAt: null } : w
-  );
+  return windows.filter(w => w.resetsAt == null || w.resetsAt > nowSec);
 }
 
 export function getEffectiveRemainingPercent(account: AccountWithUsage): number | null {
@@ -127,14 +125,11 @@ const PERSISTENT_FAULTS: AccountFaultKind[] = ["auth_revoked", "forbidden", "unr
 export function getAccountFault(account: AccountWithUsage): AccountFaultKind | null {
   // Closed by OpenAI: stays marked until a fresh login or "it works again".
   if (account.deactivated) return "deactivated";
+  if (account.last_sign_in_issue && account.last_sign_in_issue !== "stale") return account.last_sign_in_issue;
   const usage = account.usage;
 
   // A 429 is the provider asking us to wait, not a broken account.
   if (usage?.rate_limited) return null;
-
-  // `from_cache` only means a parked account's access token aged out, which is
-  // normal: Codex refreshes it on the next switch. The account still works, so
-  // the replayed figures are shown with their date instead of greying it out.
 
   if (usage?.error) {
     const kind = usage.error_kind;

@@ -260,6 +260,7 @@ pub struct StoredAccount {
 }
 
 impl StoredAccount {
+    pub(crate) const USAGE_FAILURE_KEY: &'static str = "usage_unavailable";
     pub(crate) const SIGN_IN_ISSUE_KEY: &'static str = "last_sign_in_issue";
 
     /// Create a new account with API key authentication
@@ -666,7 +667,11 @@ impl AccountInfo {
             },
             created_at: account.created_at,
             last_used_at: account.last_used_at,
-            cached_usage: account.cached_usage.clone(),
+            cached_usage: if account.extra.contains_key(StoredAccount::USAGE_FAILURE_KEY) {
+                Some(UsageInfo::error(account.id.clone(), "Usage unavailable".into()))
+            } else {
+                account.cached_usage.clone()
+            },
             cached_usage_updated_at: account.cached_usage_updated_at,
             last_sign_in_issue: account.extra.get(StoredAccount::SIGN_IN_ISSUE_KEY)
                 .and_then(|value| value.as_str()).map(str::to_owned),

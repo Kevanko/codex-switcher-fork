@@ -14,7 +14,6 @@ pub mod web;
 #[cfg(test)]
 pub(crate) static TEST_ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-use tauri::Manager;
 
 use commands::{
     add_account_from_file, add_claude_account_from_active_session,
@@ -25,7 +24,7 @@ use commands::{
     get_active_account_info, get_gateway_key_secret,
     get_masked_account_ids, get_usage, import_accounts_full_encrypted_file,
     import_accounts_slim_text, list_accounts, list_gateway_accounts,
-    refresh_account_metadata, refresh_all_accounts_usage, refresh_tray_menu, rename_account,
+    refresh_account_metadata, refresh_all_accounts_usage, refresh_usage_stream, refresh_tray_menu, rename_account,
     rename_gateway_account, set_masked_account_ids,
     activate_claude_token_account, add_claude_token_account, create_claude_token_account,
     deactivate_claude_token, delete_claude_token_account, get_claude_token_secret,
@@ -43,11 +42,7 @@ pub fn run() {
         // shortcut again used to start a second process — and a second tray
         // icon. Hand the launch to the instance already running instead.
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.show();
-                let _ = window.unminimize();
-                let _ = window.set_focus();
-            }
+            let _ = commands::tray::show_main_window(app);
         }))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
@@ -116,6 +111,7 @@ pub fn run() {
             get_masked_account_ids,
             set_masked_account_ids,
             // Tray
+            commands::tray::hide_to_tray,
             set_tray_mode_enabled,
             refresh_tray_menu,
             // OAuth
@@ -126,7 +122,7 @@ pub fn run() {
             // Usage
             get_usage,
             refresh_account_metadata,
-            refresh_all_accounts_usage,
+            refresh_all_accounts_usage, refresh_usage_stream,
             warmup_account,
             warmup_all_accounts,
             // Process detection

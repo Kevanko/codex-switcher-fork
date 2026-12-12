@@ -228,6 +228,7 @@ pub async fn rename_claude_token_account(id: String, name: String) -> Result<(),
 #[tauri::command]
 pub async fn delete_claude_token_account(id: String) -> Result<(), String> {
     super::run_blocking(move || with_store(|store| {
+        crate::backups::before_delete(store)?;
         let before = store.claude_token_accounts.len();
         store.claude_token_accounts.retain(|a| a.id != id);
         if store.claude_token_accounts.len() == before {

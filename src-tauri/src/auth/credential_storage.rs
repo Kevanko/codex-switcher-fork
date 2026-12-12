@@ -223,7 +223,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<AccountsStore> {
     decode_store(serde_json::from_value(value)?)
 }
 
-pub(super) fn is_protected(bytes: &[u8]) -> bool {
+pub(crate) fn is_protected(bytes: &[u8]) -> bool {
     serde_json::from_slice::<serde_json::Value>(bytes)
         .is_ok_and(|value| value.get(STORE_FIELD).is_some() || value.get(KEYRING_FIELD).is_some())
 }

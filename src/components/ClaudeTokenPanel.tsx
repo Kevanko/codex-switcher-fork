@@ -1,3 +1,5 @@
+import { LookButton, ProfileMark, lookStyle } from "./AccountLookPicker";
+import type { AccountLook } from "../lib/accountLooks";
 import { ActionDialog, ModalDialog, type DialogAction } from "./ModalDialog";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
@@ -16,13 +18,15 @@ function daysUntil(iso: string): number {
 }
 
 interface Props {
+  looks: Record<string, AccountLook>;
+  onLookChange: (id: string, look: AccountLook) => void;
   language: Lang;
   backupRevision: number;
   /** Reports the current token list up to the parent (tab badge + stats). */
   onTokensChange?: (tokens: ClaudeTokenAccountInfo[]) => void;
 }
 
-export function ClaudeTokenPanel({ language, backupRevision, onTokensChange }: Props) {
+export function ClaudeTokenPanel({ looks, onLookChange, language, backupRevision, onTokensChange }: Props) {
   const lang = language;
   const [accounts, setAccounts] = useState<ClaudeTokenAccountInfo[]>([]);
   const [loading, setLoading] = useState(true);
@@ -144,6 +148,7 @@ export function ClaudeTokenPanel({ language, backupRevision, onTokensChange }: P
               <button
                 type="button" key={account.id} aria-pressed={current?.id === account.id}
                 className={`acc-row${current?.id === account.id ? " is-selected" : ""}${account.is_active ? " is-active-acc" : ""}`}
+                data-tinted={looks[account.id]?.color ? "" : undefined} style={lookStyle(looks[account.id])}
                 onClick={() => setSelectedId(account.id)}
                 onKeyDown={(event) => {
                   if (!["ArrowDown", "ArrowUp"].includes(event.key)) return;
@@ -155,9 +160,9 @@ export function ClaudeTokenPanel({ language, backupRevision, onTokensChange }: P
                   next.click();
                 }}
               >
-                <span className="acc-gutter"><span className="st-dot" style={{ background: account.is_active ? "var(--ok)" : "var(--text-3)" }} /></span>
+                <ProfileMark look={looks[account.id]} />
                 <span className="acc-main">
-                  <span className="acc-name">{account.name}</span>
+                  <span className="acc-name">{account.is_active && "✓ "}{account.name}</span>
                   <span className="acc-sub">{account.plan_label || account.token_masked}</span>
                 </span>
                 <span className="acc-right">
@@ -180,8 +185,10 @@ export function ClaudeTokenPanel({ language, backupRevision, onTokensChange }: P
         )}
         {current ? (
           <div className="detail">
-            <section className="dcard">
+            <section className="dcard" data-tinted={looks[current.id]?.color ? "" : undefined} style={lookStyle(looks[current.id])}>
+              <div className="dcard-bar" />
               <div className="dhead">
+                <LookButton key={current.id} look={looks[current.id]} ru={lang === "ru"} onChange={next => onLookChange(current.id, next)} />
                 <div className="dhead-main">
                   <div className="dhead-eyebrow">{current.is_active ? L(lang, "Активный токен", "Active token") : "Claude CLI"}</div>
                   <h2 className="dhead-name cli-token-name">{current.name}</h2>
@@ -285,7 +292,7 @@ function AddExistingForm({
       </div>
       <textarea className="ui-input" placeholder={L(lang, "Вставь токен из «claude setup-token» (sk-ant-…)", "Paste the token from “claude setup-token” (sk-ant-…)")}
         value={token} onChange={(e) => setToken(e.target.value)} rows={3}
-        style={{ fontFamily: "var(--mono)", fontSize: 12, resize: "vertical" }} />
+        style={{ fontFamily: "var(--mono)", fontSize: "calc(12px * var(--fz, 1))", resize: "vertical" }} />
       <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
         <button type="button" className="chip" onClick={onClose}>{L(lang, "Отмена", "Cancel")}</button>
         <button type="button" className="chip chip--add" disabled={saving || !name.trim() || !token.trim()} onClick={() => void submit()}>

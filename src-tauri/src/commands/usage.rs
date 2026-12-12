@@ -25,6 +25,10 @@ pub async fn get_usage(account_id: String, force: Option<bool>) -> Result<UsageI
         Err(e) => {
             // {:#} keeps the cause chain (TLS, DNS, timeout) instead of only "Failed to send GET request".
             crate::applog::log_change(&key, "ERROR", &format!("{}: usage request failed: {e:#}", account.name));
+            let failure = UsageInfo::error(account.id.clone(), "Usage unavailable".into());
+            super::run_blocking(move || {
+                update_account_usage_cache(&account, &failure).map_err(|error| error.to_string())
+            }).await?;
             return Err(format!("{e:#}"));
         }
     };
@@ -85,6 +89,21 @@ pub async fn refresh_account_metadata(account_id: String) -> Result<AccountInfo,
 /// Refresh usage info for all accounts
 #[tauri::command]
 pub async fn refresh_all_accounts_usage(account_ids: Option<Vec<String>>) -> Result<Vec<UsageInfo>, String> {
+    refresh_batch(account_ids, None).await
+}
+
+#[tauri::command]
+pub async fn refresh_usage_stream(
+    account_ids: Vec<String>,
+    progress: tauri::ipc::Channel<UsageInfo>,
+) -> Result<Vec<UsageInfo>, String> {
+    refresh_batch(Some(account_ids), Some(progress)).await
+}
+
+async fn refresh_batch(
+    account_ids: Option<Vec<String>>,
+    progress: Option<tauri::ipc::Channel<UsageInfo>>,
+) -> Result<Vec<UsageInfo>, String> {
     let mut store = tokio::task::spawn_blocking(load_accounts)
         .await.map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())?;
@@ -92,7 +111,12 @@ pub async fn refresh_all_accounts_usage(account_ids: Option<Vec<String>>) -> Res
         let ids: std::collections::HashSet<_> = ids.into_iter().collect();
         store.accounts.retain(|account| ids.contains(&account.id));
     }
-    let usage_list = refresh_all_usage(&store.accounts, store.active_account_id.as_deref()).await;
+    let usage_list = refresh_all_usage(&store.accounts, store.active_account_id.as_deref(), |usage| {
+        if let Some(channel) = &progress {
+            // The final response is authoritative if the window closes or misses a message.
+            let _ = channel.send(usage.clone());
+        }
+    }).await;
     tokio::task::spawn_blocking(move || {
         crate::auth::storage::update_usage_batch(&store.accounts, &usage_list)?;
         Ok::<_, anyhow::Error>(usage_list)

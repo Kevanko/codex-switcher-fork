@@ -1096,7 +1096,11 @@ fn extract_credits(credits: Option<CreditStatusDetails>) -> Option<CreditStatusD
 }
 
 /// Refresh all account usage
-pub async fn refresh_all_usage(accounts: &[StoredAccount], active_id: Option<&str>) -> Vec<UsageInfo> {
+pub async fn refresh_all_usage(
+    accounts: &[StoredAccount],
+    active_id: Option<&str>,
+    progress: impl Fn(&UsageInfo),
+) -> Vec<UsageInfo> {
     println!("[Usage] Refreshing usage for {} accounts", accounts.len());
 
     const CONCURRENCY: usize = 6;
@@ -1111,6 +1115,7 @@ pub async fn refresh_all_usage(accounts: &[StoredAccount], active_id: Option<&st
             }
         })
         .buffer_unordered(CONCURRENCY)
+        .inspect(progress)
         .collect()
         .await;
 

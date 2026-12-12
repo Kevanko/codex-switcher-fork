@@ -410,7 +410,7 @@ export function AddAccountModal({
                   : t.addAccount.subtitle}
             </p>
           </div>
-          <button type="button" className="ui-icon-button" onClick={dismiss}
+          <button type="button" className="icon-btn icon-btn--md" onClick={dismiss}
             disabled={isReauthorize && (loading || cancelling)}
             title={!isReauthorize && hasDraft ? (ru ? "Свернуть" : "Minimize") : t.common.close}>
             {!isReauthorize && hasDraft ? <Minus size={16} /> : <X size={16} />}
@@ -532,7 +532,7 @@ export function AddAccountModal({
               )}
               {!confirmClearSession ? <button
                 type="button"
-                className="ui-action-button is-ghost"
+                className="btn btn--md btn--ghost"
                 style={{ alignSelf: "flex-start", color: "var(--bad)" }}
                 disabled={loading || sessionCleared}
                 onClick={() => setConfirmClearSession(true)}
@@ -576,7 +576,7 @@ export function AddAccountModal({
                 />
                 <button
                   type="button"
-                  className="ui-action-button"
+                  className="btn btn--md"
                   onClick={() => void handleSelectFile()}
                 >
                   <FolderOpen size={16} />{t.addAccount.browse}
@@ -601,7 +601,7 @@ export function AddAccountModal({
                     <input type="text" readOnly value={authUrl} aria-label={t.addAccount.authUrl} />
                     <button
                       type="button"
-                      className="ui-icon-button"
+                      className="icon-btn icon-btn--md"
                       onClick={() => {
                         void navigator.clipboard.writeText(authUrl).then(() => {
                           setCopied(true); setTimeout(() => setCopied(false), 1800);
@@ -613,7 +613,7 @@ export function AddAccountModal({
                     </button>
                     <button
                       type="button"
-                      className="ui-icon-button"
+                      className="icon-btn icon-btn--md"
                       onClick={() => void openExternalUrl(authUrl)}
                       title={t.addAccount.openLink}
                     >
@@ -676,7 +676,7 @@ export function AddAccountModal({
                     <>
                       <span className="mail-code-n">{loginCode.code}</span>
                       <span className="mail-code-h">{codeCopied ? <><Check size={13} />{ru ? "скопирован" : "copied"}</> : (ru ? "из письма" : "from the email")}</span>
-                      <button type="button" className="ui-icon-button" title={ru ? "Скопировать" : "Copy"}
+                      <button type="button" className="icon-btn icon-btn--md" title={ru ? "Скопировать" : "Copy"}
                         onClick={() => {
                           if ((loginCode.received_at ?? 0) * 1000 + MAIL_CODE_LIFETIME <= Date.now()) return;
                           void navigator.clipboard.writeText(loginCode.code).then(() => setCodeCopied(true)).catch(() => {});
@@ -708,7 +708,7 @@ export function AddAccountModal({
                 />
                 <button
                   type="button"
-                  className="ui-action-button"
+                  className="btn btn--md"
                   onClick={() => void handleSelectFile()}
                 >
                   <FolderOpen size={16} />{t.addAccount.browse}
@@ -765,17 +765,17 @@ export function AddAccountModal({
           )}
           <div className="modal-footer add-account-footer">
             {!isReauthorize && hasDraft && !confirmDiscard && (
-              <button type="button" className="ui-action-button is-ghost discard-draft" onClick={() => setConfirmDiscard(true)} disabled={loading || cancelling}>
+              <button type="button" className="btn btn--md btn--ghost discard-draft" onClick={() => setConfirmDiscard(true)} disabled={loading || cancelling}>
                 {ru ? "Удалить черновик" : "Discard draft"}
               </button>
             )}
-            <button type="button" className="ui-action-button is-ghost" onClick={confirmDiscard ? () => setConfirmDiscard(false) : dismiss}
+            <button type="button" className="btn btn--md btn--ghost" onClick={confirmDiscard ? () => setConfirmDiscard(false) : dismiss}
               disabled={isReauthorize && (loading || cancelling)}>
               {confirmDiscard ? (ru ? "Оставить черновик" : "Keep draft") : !isReauthorize && hasDraft ? (ru ? "Свернуть" : "Minimize") : t.common.cancel}
             </button>
             <button
               type="button"
-              className="ui-action-button is-primary"
+              className="btn btn--md btn--primary"
               onClick={confirmDiscard ? discard : handleSubmit}
               disabled={signInCompleted ? loading || cancelling : confirmDiscard ? loading || cancelling : submitDisabled}
             >

@@ -3,7 +3,7 @@ use chrono::{DateTime, Local, NaiveDateTime, TimeZone, Utc};
 use std::{fs, path::PathBuf, process::Command};
 use uuid::Uuid;
 
-use crate::auth::{load_accounts, with_store};
+use crate::auth::{credential_storage, storage::replace_private_file, with_store};
 use crate::types::{ZcodeAccount, ZcodeAccountInfo, ZcodeBalance, ZcodePlanEntry, ZcodePlanInfo};
 
 fn zcode_dir() -> Result<PathBuf> { Ok(dirs::home_dir().context("Could not find home directory")?.join(".zcode").join("v2")) }
@@ -41,6 +41,7 @@ pub async fn list_zcode_accounts() -> Result<Vec<ZcodeAccountInfo>, String> {
 
 fn list_zcode_accounts_from_disk() -> Result<Vec<ZcodeAccountInfo>, String> {
     with_store(|store| {
+        recover_switch(store.active_zcode_account_id.as_deref())?;
         let mut changed = false;
         // Live credentials drift as ZCode rotates tokens. Only a positive match
         // can replace the current active badge.
@@ -89,167 +90,260 @@ fn list_zcode_accounts_from_disk() -> Result<Vec<ZcodeAccountInfo>, String> {
 }
 #[tauri::command]
 pub async fn capture_zcode_account(name: String) -> Result<ZcodeAccountInfo, String> {
-    let name = name.trim().to_string();
-    if name.is_empty() {
-        return Err("Account name is empty".into());
-    }
-    with_store(|store| {
-        if store
-            .zcode_accounts
-            .iter()
-            .any(|a| a.name.eq_ignore_ascii_case(&name))
-        {
-            anyhow::bail!("An account with this name already exists");
+    super::run_blocking(move || {
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            return Err("Account name is empty".into());
         }
-        let (credentials, config) = files()?;
-        let credentials_json = fs::read_to_string(&credentials)
-            .with_context(|| format!("ZCode credentials not found: {}", credentials.display()))?;
-        let config_json = fs::read_to_string(&config)
-            .with_context(|| format!("ZCode config not found: {}", config.display()))?;
-        serde_json::from_str::<serde_json::Value>(&credentials_json)
-            .context("ZCode credentials.json is invalid")?;
-        serde_json::from_str::<serde_json::Value>(&config_json)
-            .context("ZCode config.json is invalid")?;
-        let now = Utc::now();
-        let account = ZcodeAccount {
-            id: Uuid::new_v4().to_string(),
-            name,
-            credentials_json,
-            config_json,
-            created_at: now,
-            plan: None,
-            activated_at: Some(now),
-        };
-        store.active_zcode_account_id = Some(account.id.clone());
-        let out = info(&account, store.active_zcode_account_id.as_deref());
-        store.zcode_accounts.push(account);
-        Ok((out, true))
-    })
-    .map_err(|e| e.to_string())
+        with_store(|store| {
+            recover_switch(store.active_zcode_account_id.as_deref())?;
+            if store
+                .zcode_accounts
+                .iter()
+                .any(|a| a.name.eq_ignore_ascii_case(&name))
+            {
+                anyhow::bail!("An account with this name already exists");
+            }
+            let (credentials, config) = files()?;
+            let credentials_json = fs::read_to_string(&credentials)
+                .with_context(|| format!("ZCode credentials not found: {}", credentials.display()))?;
+            let config_json = fs::read_to_string(&config)
+                .with_context(|| format!("ZCode config not found: {}", config.display()))?;
+            serde_json::from_str::<serde_json::Value>(&credentials_json)
+                .context("ZCode credentials.json is invalid")?;
+            serde_json::from_str::<serde_json::Value>(&config_json)
+                .context("ZCode config.json is invalid")?;
+            let now = Utc::now();
+            let account = ZcodeAccount {
+                id: Uuid::new_v4().to_string(),
+                name,
+                credentials_json,
+                config_json,
+                created_at: now,
+                plan: None,
+                activated_at: Some(now),
+            };
+            store.active_zcode_account_id = Some(account.id.clone());
+            let out = info(&account, store.active_zcode_account_id.as_deref());
+            store.zcode_accounts.push(account);
+            Ok((out, true))
+        })
+        .map_err(|e| format!("{e:#}"))
+    }).await
 }
 #[tauri::command]
-pub async fn activate_zcode_account(id: String) -> Result<(), String> {
+pub async fn activate_zcode_account(id: String) -> Result<bool, String> {
     super::run_blocking(move || activate_zcode_account_on_disk(id)).await
 }
 
-fn activate_zcode_account_on_disk(id: String) -> Result<(), String> {
-    if !load_accounts()
-        .map_err(|e| e.to_string())?
-        .zcode_accounts
-        .iter()
-        .any(|a| a.id == id)
-    {
-        return Err("ZCode account not found".into());
-    }
-    let (credentials, config) = files().map_err(|e| e.to_string())?;
-    let dir = credentials.parent().ok_or("Invalid ZCode path")?;
-    let restart_target = zcode_executable();
-    close_zcode().map_err(|e| e.to_string())?;
+// The store's active ID is the commit marker. The encrypted journal survives a
+// crash between the two file replacements and the durable store commit.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PendingSwitch {
+    target: String,
+    old: [Option<String>; 2],
+    new: [String; 2],
+}
 
-    with_store(|store| {
-        // Preserve the outgoing profile's live credentials before replacing the files.
-        if let Some(active_id) = store
-            .active_zcode_account_id
-            .as_deref()
-            .filter(|active| *active != id)
-        {
-            if let Some(active) = store.zcode_accounts.iter_mut().find(|a| a.id == active_id) {
-                if let Ok((live_credentials, live_config)) = read_live_snapshot() {
-                    active.credentials_json = live_credentials;
-                    active.config_json = live_config;
-                    if let Some(plan) = active.activated_at.and_then(read_live_plan) {
-                        active.plan = Some(plan);
-                    }
-                }
-            }
+fn journal_path() -> Result<PathBuf> {
+    Ok(crate::auth::get_config_dir()?.join("zcode-switch.pending"))
+}
+
+fn read_optional(path: &std::path::Path) -> Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(value) => Ok(Some(value)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn recover_pair(paths: &[PathBuf; 2], pending: &PendingSwitch, active: Option<&str>) -> Result<()> {
+    if active == Some(pending.target.as_str()) { return Ok(()); }
+    // Never overwrite credentials edited by ZCode after an interrupted switch.
+    let current = [read_optional(&paths[0])?, read_optional(&paths[1])?];
+    for i in 0..2 {
+        anyhow::ensure!(current[i] == pending.old[i] || current[i].as_ref() == Some(&pending.new[i]),
+            "Файлы ZCode изменились после прерывания. Автоматический откат остановлен");
+    }
+    for i in 0..2 {
+        if current[i] == pending.old[i] { continue; }
+        match &pending.old[i] {
+            Some(data) => replace_private_file(&paths[i], data.as_bytes())?,
+            None => fs::remove_file(&paths[i])?,
         }
-        let incoming = store
-            .zcode_accounts
-            .iter_mut()
-            .find(|a| a.id == id)
-            .context("ZCode account not found")?;
-        fs::create_dir_all(dir)?;
-        atomic_write(&credentials, &incoming.credentials_json)?;
-        atomic_write(&config, &incoming.config_json)?;
-        // Keep the incoming profile's last known plan until a fresh reading replaces it.
-        incoming.activated_at = Some(Utc::now());
+    }
+    Ok(())
+}
+
+fn recover_switch(active: Option<&str>) -> Result<()> {
+    let path = journal_path()?;
+    if !path.try_exists()? { return Ok(()); }
+    let bytes = fs::read(&path)?;
+    anyhow::ensure!(credential_storage::is_protected(&bytes), "Invalid ZCode journal");
+    let mut envelope = credential_storage::decode(&bytes)?;
+    let pending: PendingSwitch = serde_json::from_value(
+        envelope.extra.remove("pending_zcode").context("Missing ZCode recovery data")?
+    )?;
+    let (a, b) = files()?;
+    recover_pair(&[a, b], &pending, active)?;
+    fs::remove_file(path)?;
+    Ok(())
+}
+
+fn activate_zcode_account_on_disk(id: String) -> Result<bool, String> {
+    static SWITCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = SWITCH.try_lock().map_err(|_| "ZCode уже переключается")?;
+    let mut restart = None;
+    let result = with_store(|store| {
+        recover_switch(store.active_zcode_account_id.as_deref())?;
+        anyhow::ensure!(store.active_zcode_account_id.as_ref() != Some(&id), "ZCode уже активен");
+        let account = store.zcode_accounts.iter().find(|a| a.id == id).context("ZCode account not found")?;
+        let new = [account.credentials_json.clone(), account.config_json.clone()];
+        for data in &new {
+            serde_json::from_str::<serde_json::Value>(data.trim_start_matches('\u{feff}'))
+                .context("Invalid ZCode profile")?;
+        }
+        let (credentials, config) = files()?;
+        fs::create_dir_all(credentials.parent().context("Invalid ZCode path")?)?;
+        restart = close_zcode()?;
+        let old = [read_optional(&credentials)?, read_optional(&config)?];
+        if let Some(active) = store.zcode_accounts.iter_mut()
+            .find(|a| Some(&a.id) == store.active_zcode_account_id.as_ref()) {
+            let previous = old[0].as_ref().context("Нет текущих данных входа ZCode")?;
+            let settings = old[1].as_ref().context("Нет текущих настроек ZCode")?;
+            for data in [previous, settings] {
+                serde_json::from_str::<serde_json::Value>(data.trim_start_matches('\u{feff}'))?;
+            }
+            active.credentials_json = previous.clone();
+            active.config_json = settings.clone();
+            if let Some(plan) = active.activated_at.and_then(read_live_plan) { active.plan = Some(plan); }
+        }
+        let pending = PendingSwitch { target: id.clone(), old, new };
+        let mut envelope = crate::types::AccountsStore::default();
+        envelope.extra.insert("pending_zcode".into(), serde_json::to_value(&pending)?);
+        replace_private_file(&journal_path()?, &credential_storage::encode(&envelope)?)?;
+        replace_private_file(&credentials, pending.new[0].as_bytes())?;
+        replace_private_file(&config, pending.new[1].as_bytes())?;
+        store.zcode_accounts.iter_mut().find(|a| a.id == id)
+            .context("ZCode account not found")?.activated_at = Some(Utc::now());
         store.active_zcode_account_id = Some(id);
         Ok(((), true))
-    })
-    .map_err(|e| e.to_string())?;
-    start_zcode(restart_target.as_deref()).map_err(|e| e.to_string())
+    });
+    let cleanup = with_store(|store| {
+        recover_switch(store.active_zcode_account_id.as_deref())?;
+        Ok(((), false))
+    });
+    if let Err(e) = cleanup {
+        return Err(format!("Не завершено восстановление ZCode. Закрой ZCode и обнови список. {e:#}"));
+    }
+    if let Err(error) = result {
+        if let Some(path) = restart.as_deref() {
+            start_zcode(Some(path)).map_err(|e| format!("{error:#}. Не удалось запустить прежний профиль: {e}"))?;
+        }
+        return Err(format!("{error:#}"));
+    }
+    start_zcode(restart.as_deref()).map_err(|e| format!("Профиль сохранён. Запусти ZCode вручную. {e}"))
 }
+
 fn read_live_snapshot() -> Result<(String,String)> { let (cred,config)=files()?; Ok((fs::read_to_string(cred)?,fs::read_to_string(config)?)) }
 #[tauri::command]
 pub async fn delete_zcode_account(id: String) -> Result<(), String> {
-    with_store(|store| {
-        let before = store.zcode_accounts.len();
-        store.zcode_accounts.retain(|a| a.id != id);
-        if store.zcode_accounts.len() == before {
-            anyhow::bail!("ZCode account not found");
-        }
-        if store.active_zcode_account_id.as_deref() == Some(id.as_str()) {
-            store.active_zcode_account_id = None;
-        }
-        Ok(((), true))
-    })
-    .map_err(|e| e.to_string())
+    super::run_blocking(move || {
+        with_store(|store| {
+            recover_switch(store.active_zcode_account_id.as_deref())?;
+            crate::backups::before_delete(store)?;
+            let before = store.zcode_accounts.len();
+            store.zcode_accounts.retain(|a| a.id != id);
+            if store.zcode_accounts.len() == before {
+                anyhow::bail!("ZCode account not found");
+            }
+            if store.active_zcode_account_id.as_deref() == Some(id.as_str()) {
+                store.active_zcode_account_id = None;
+            }
+            Ok(((), true))
+        })
+        .map_err(|e| format!("{e:#}"))
+    }).await
 }
 #[tauri::command]
 pub async fn rename_zcode_account(id: String, name: String) -> Result<(), String> {
-    let name = name.trim().to_string();
-    if name.is_empty() {
-        return Err("Account name is empty".into());
-    }
-    with_store(|store| {
-        let account = store
-            .zcode_accounts
-            .iter_mut()
-            .find(|a| a.id == id)
-            .context("ZCode account not found")?;
-        account.name = name;
-        Ok(((), true))
-    })
-    .map_err(|e| e.to_string())
+    super::run_blocking(move || {
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            return Err("Account name is empty".into());
+        }
+        with_store(|store| {
+            let account = store
+                .zcode_accounts
+                .iter_mut()
+                .find(|a| a.id == id)
+                .context("ZCode account not found")?;
+            account.name = name;
+            Ok(((), true))
+        })
+        .map_err(|e| format!("{e:#}"))
+    }).await
 }
-fn atomic_write(path:&std::path::Path,data:&str)->Result<()>{crate::auth::storage::replace_private_file(path, data.as_bytes())}
 #[cfg(windows)]
-fn close_zcode() -> Result<()> {
-    let _ = hidden_command("taskkill").args(["/F", "/T", "/IM", "ZCode.exe"]).status();
-    std::thread::sleep(std::time::Duration::from_millis(700));
-    Ok(())
-}
-#[cfg(not(windows))] fn close_zcode()->Result<()>{Ok(())}
-#[cfg(windows)]
-fn hidden_command(name: &str) -> Command {
+fn powershell(script: &str, path: Option<&str>) -> Result<String> {
     use std::os::windows::process::CommandExt;
-    let mut command = Command::new(name);
-    command.creation_flags(0x08000000); // CREATE_NO_WINDOW
-    command
+    let mut command = Command::new("powershell.exe");
+    command.creation_flags(0x08000000).args(["-NoProfile", "-NonInteractive", "-Command", script]);
+    if let Some(path) = path { command.env("SWITCHER_ZCODE_PATH", path); }
+    let out = command.output()?;
+    anyhow::ensure!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr).trim());
+    Ok(String::from_utf8(out.stdout)?.trim().to_owned())
 }
 
 #[cfg(windows)]
-fn zcode_executable() -> Option<String> {
-    let out = hidden_command("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", r#"
+fn close_zcode() -> Result<Option<String>> {
+    let path = powershell(r#"
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new()
-Get-Process -Name ZCode -ErrorAction SilentlyContinue |
-  Where-Object { $_.MainWindowHandle -ne 0 } |
-  Select-Object -First 1 -ExpandProperty Path
-"#]).output().ok()?;
-    let path = String::from_utf8(out.stdout).ok()?.trim().to_owned();
-    (!path.is_empty()).then_some(path)
+$ErrorActionPreference = 'Stop'
+$apps = @(Get-Process -Name ZCode -ErrorAction SilentlyContinue)
+if (!$apps.Count) { exit 0 }
+$paths = @($apps | Select-Object -ExpandProperty Path -Unique)
+if ($paths.Count -ne 1 -or !$paths[0]) { throw 'Cannot identify one ZCode installation' }
+$apps | Where-Object MainWindowHandle | ForEach-Object { [void]$_.CloseMainWindow() }
+for ($i=0; $i -lt 40; $i++) {
+    if (!(Get-Process -Name ZCode -ErrorAction SilentlyContinue)) { $paths[0]; exit 0 }
+    Start-Sleep -Milliseconds 100
 }
-#[cfg(not(windows))] fn zcode_executable()->Option<String>{None}
+throw 'Close ZCode completely before switching profiles'
+"#, None)?;
+    Ok((!path.is_empty()).then_some(path))
+}
+
+#[cfg(not(windows))]
+fn close_zcode() -> Result<Option<String>> {
+    let out = Command::new("ps").args(["-A", "-o", "comm="]).output()?;
+    anyhow::ensure!(out.status.success(), "Cannot check ZCode processes");
+    anyhow::ensure!(!String::from_utf8_lossy(&out.stdout).lines().any(|line|
+        line.trim().rsplit('/').next().is_some_and(|s| s.eq_ignore_ascii_case("zcode"))),
+        "Close ZCode before switching profiles");
+    Ok(None)
+}
+
 #[cfg(windows)]
-fn start_zcode(path: Option<&str>) -> Result<()> {
-    if let Some(path) = path.filter(|p| !p.trim().is_empty()) {
-        Command::new(path).spawn()?;
-    } else {
-        hidden_command("cmd").args(["/c", "start", "", "ZCode"]).spawn()?;
-    }
-    Ok(())
+fn start_zcode(path: Option<&str>) -> Result<bool> {
+    powershell(r#"
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new()
+$ErrorActionPreference = 'Stop'
+$exe = if ($env:SWITCHER_ZCODE_PATH) { $env:SWITCHER_ZCODE_PATH } else { 'ZCode.exe' }
+Start-Process -FilePath $exe
+for ($i=0; $i -lt 80; $i++) {
+    $app = Get-Process -Name ZCode -ErrorAction SilentlyContinue |
+        Where-Object { $_.MainWindowHandle -ne 0 -and $_.Responding -and
+          (!$env:SWITCHER_ZCODE_PATH -or $_.Path -eq $env:SWITCHER_ZCODE_PATH) }
+    if ($app) { exit 0 }
+    Start-Sleep -Milliseconds 125
 }
-#[cfg(not(windows))] fn start_zcode(_:Option<&str>)->Result<()>{Ok(())}
+throw 'ZCode window did not appear'
+"#, Some(path.unwrap_or("")))?;
+    Ok(true)
+}
+#[cfg(not(windows))]
+fn start_zcode(_: Option<&str>) -> Result<bool> { Ok(false) }
 
 // ── Z.ai plan + token balances ───────────────────────────────────────────────
 //
@@ -378,55 +472,88 @@ fn read_live_plan(since: DateTime<Utc>) -> Option<ZcodePlanInfo> {
 /// provider settings rather than the sign-in itself.
 #[tauri::command]
 pub async fn import_zcode_account_from_file(name: String, path: String) -> Result<ZcodeAccountInfo, String> {
-    let name = name.trim().to_string();
-    if name.is_empty() { return Err("Account name is empty".into()) }
+    super::run_blocking(move || {
+        let name = name.trim().to_string();
+        if name.is_empty() { return Err("Account name is empty".into()) }
 
-    let credentials_path = PathBuf::from(&path);
-    let credentials_json = fs::read_to_string(&credentials_path)
-        .map_err(|e| format!("Could not read {}: {e}", credentials_path.display()))?;
-    serde_json::from_str::<serde_json::Value>(&credentials_json)
-        .map_err(|_| "That file is not valid JSON — pick ~/.zcode/v2/credentials.json".to_string())?;
+        let credentials_path = PathBuf::from(&path);
+        let credentials_json = fs::read_to_string(&credentials_path)
+            .map_err(|e| format!("Could not read {}: {e}", credentials_path.display()))?;
+        serde_json::from_str::<serde_json::Value>(&credentials_json)
+            .map_err(|_| "That file is not valid JSON — pick ~/.zcode/v2/credentials.json".to_string())?;
 
-    let sibling = credentials_path.with_file_name("config.json");
-    let config_json = match fs::read_to_string(&sibling) {
-        Ok(text) => text,
-        Err(_) => {
-            let (_, live_config) = files().map_err(|e| e.to_string())?;
-            fs::read_to_string(&live_config)
-                .map_err(|_| "No config.json next to that file and none in ~/.zcode/v2".to_string())?
-        }
-    };
-    serde_json::from_str::<serde_json::Value>(&config_json)
-        .map_err(|_| "config.json is not valid JSON".to_string())?;
-
-    with_store(|store| {
-        if store
-            .zcode_accounts
-            .iter()
-            .any(|a| a.name.eq_ignore_ascii_case(&name))
-        {
-            anyhow::bail!("An account with this name already exists");
-        }
-        let account = ZcodeAccount {
-            id: Uuid::new_v4().to_string(),
-            name,
-            credentials_json,
-            config_json,
-            created_at: Utc::now(),
-            // Imported snapshots have no local balance history to read.
-            plan: None,
-            activated_at: None,
+        let sibling = credentials_path.with_file_name("config.json");
+        let config_json = match fs::read_to_string(&sibling) {
+            Ok(text) => text,
+            Err(_) => {
+                let (_, live_config) = files().map_err(|e| format!("{e:#}"))?;
+                fs::read_to_string(&live_config)
+                    .map_err(|_| "No config.json next to that file and none in ~/.zcode/v2".to_string())?
+            }
         };
-        let out = info(&account, store.active_zcode_account_id.as_deref());
-        store.zcode_accounts.push(account);
-        Ok((out, true))
-    })
-    .map_err(|e| e.to_string())
+        serde_json::from_str::<serde_json::Value>(&config_json)
+            .map_err(|_| "config.json is not valid JSON".to_string())?;
+
+        with_store(|store| {
+            recover_switch(store.active_zcode_account_id.as_deref())?;
+            if store
+                .zcode_accounts
+                .iter()
+                .any(|a| a.name.eq_ignore_ascii_case(&name))
+            {
+                anyhow::bail!("An account with this name already exists");
+            }
+            let account = ZcodeAccount {
+                id: Uuid::new_v4().to_string(),
+                name,
+                credentials_json,
+                config_json,
+                created_at: Utc::now(),
+                // Imported snapshots have no local balance history to read.
+                plan: None,
+                activated_at: None,
+            };
+            let out = info(&account, store.active_zcode_account_id.as_deref());
+            store.zcode_accounts.push(account);
+            Ok((out, true))
+        })
+        .map_err(|e| format!("{e:#}"))
+    }).await
 }
 
 #[cfg(test)]
 mod tests {
-    use super::entitlement;
+    use super::{entitlement, recover_pair, PendingSwitch};
+    use std::fs;
+
+    // A failed second replacement or store commit must not mix two profiles.
+    #[test]
+    fn interrupted_switch_restores_only_uncommitted_files() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let paths = [dir.path().join("credentials.json"), dir.path().join("config.json")];
+        let pending = PendingSwitch {
+            target: "next".into(),
+            old: [Some("old".into()), None],
+            new: ["token".into(), "settings".into()],
+        };
+        for writes in 1..=2 {
+            for (i, path) in paths.iter().enumerate().take(writes) {
+                fs::write(path, &pending.new[i])?;
+            }
+            recover_pair(&paths, &pending, Some("previous"))?;
+            assert_eq!(fs::read_to_string(&paths[0])?, "old");
+            assert!(!paths[1].exists());
+        }
+        fs::write(&paths[0], "token")?;
+        fs::write(&paths[1], "settings")?;
+        recover_pair(&paths, &pending, Some("next"))?;
+        assert_eq!(fs::read_to_string(&paths[0])?, "token");
+        fs::write(&paths[1], "external change")?;
+        assert!(recover_pair(&paths, &pending, None).is_err());
+        assert_eq!(fs::read_to_string(&paths[0])?, "token");
+        assert_eq!(fs::read_to_string(&paths[1])?, "external change");
+        Ok(())
+    }
 
     /// The three shapes ZCode writes, taken from real config.json snapshots.
     #[test]

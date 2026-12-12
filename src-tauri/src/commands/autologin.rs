@@ -35,35 +35,39 @@ pub(super) const LOGIN_PASSWORD_KEY: &str = "login_password";
 /// Remember (or, when empty, forget) the account's own password.
 #[tauri::command]
 pub async fn set_account_login_password(account_id: String, password: String) -> Result<(), String> {
-    with_store(|store| {
-        let acc = store
-            .accounts
-            .iter_mut()
-            .find(|a| a.id == account_id)
-            .ok_or_else(|| anyhow::anyhow!("Account not found"))?;
-        if password.is_empty() {
-            acc.extra.remove(LOGIN_PASSWORD_KEY);
-        } else {
-            acc.extra.insert(LOGIN_PASSWORD_KEY.into(), serde_json::Value::String(password));
-        }
-        Ok(((), true))
-    })
-    .map_err(|e| e.to_string())
+    super::run_blocking(move || {
+        with_store(|store| {
+            let acc = store
+                .accounts
+                .iter_mut()
+                .find(|a| a.id == account_id)
+                .ok_or_else(|| anyhow::anyhow!("Account not found"))?;
+            if password.is_empty() {
+                acc.extra.remove(LOGIN_PASSWORD_KEY);
+            } else {
+                acc.extra.insert(LOGIN_PASSWORD_KEY.into(), serde_json::Value::String(password));
+            }
+            Ok(((), true))
+        })
+        .map_err(|e| format!("{e:#}"))
+    }).await
 }
 
 /// "The account works again" - forget the deactivated marker.
 #[tauri::command]
 pub async fn clear_account_deactivated(account_id: String) -> Result<(), String> {
-    with_store(|store| {
-        let changed = store
-            .accounts
-            .iter_mut()
-            .find(|a| a.id == account_id)
-            .map(|a| a.extra.remove("deactivated_at").is_some())
-            .unwrap_or(false);
-        Ok(((), changed))
-    })
-    .map_err(|e| e.to_string())
+    super::run_blocking(move || {
+        with_store(|store| {
+            let changed = store
+                .accounts
+                .iter_mut()
+                .find(|a| a.id == account_id)
+                .map(|a| a.extra.remove("deactivated_at").is_some())
+                .unwrap_or(false);
+            Ok(((), changed))
+        })
+        .map_err(|e| format!("{e:#}"))
+    }).await
 }
 
 /// Page text that means the account is gone, reported through the URL fragment
@@ -109,21 +113,24 @@ fn path_of(url: &tauri::Url) -> String {
 
 #[tauri::command]
 pub async fn auto_relogin(app: AppHandle, account_id: String) -> Result<AccountInfo, String> {
-    if get_account(&account_id).ok().flatten().map(|a| a.extra.contains_key("deactivated_at")).unwrap_or(false) {
-        return Err("DEACTIVATED: аккаунт закрыт OpenAI - автовход невозможен".into());
-    }
     if RUNNING.swap(true, std::sync::atomic::Ordering::SeqCst) {
         return Err("BUSY: автовход уже идёт для другого аккаунта - подожди".into());
     }
     let _guard = RunGuard;
-    let account = get_account(&account_id).map_err(|e| e.to_string())?.ok_or("Account not found")?;
+    let id = account_id.clone();
+    let (account, mail) = super::run_blocking(move || {
+        let account = get_account(&id).map_err(|e| e.to_string())?.ok_or("Account not found")?;
+        if account.extra.contains_key("deactivated_at") {
+            return Err("DEACTIVATED: аккаунт закрыт OpenAI - автовход невозможен".into());
+        }
+        Ok((account, stored_mail_pair(&id).ok()))
+    }).await?;
     log(&format!("start {} ({})", account.name, account_id));
     if !matches!(account.auth_data, AuthData::ChatGPT { .. }) {
         return Err("Автовход работает только для аккаунтов ChatGPT".into());
     }
     let email = account.email.clone().ok_or("У аккаунта нет почты в профиле")?;
     // The profile email identifies the account; mailbox access only reads email challenges.
-    let mail = stored_mail_pair(&account_id).ok();
     let password = account
         .extra
         .get(LOGIN_PASSWORD_KEY)

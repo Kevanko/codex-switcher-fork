@@ -530,8 +530,8 @@ fn switch_codex_account_on_disk(account_id: String) -> Result<(), String> {
 /// Remove an account
 #[tauri::command]
 pub async fn delete_account(account_id: String) -> Result<(), String> {
-    let _ = crate::backups::create("before-delete");
-    remove_account(&account_id).map_err(|e| e.to_string())?;
+    let _switch = SWITCH_LOCK.lock().await;
+    super::run_blocking(move || remove_account(&account_id).map_err(|e| format!("{e:#}"))).await?;
     Ok(())
 }
 
@@ -678,53 +678,36 @@ pub async fn remove_account_and_session(account_id: String) -> Result<(), String
     use crate::auth::switcher::get_codex_auth_file;
 
     let _switch = SWITCH_LOCK.lock().await;
-    let store = load_accounts().map_err(|e| e.to_string())?;
-    let account = store
-        .accounts
-        .iter()
-        .find(|a| a.id == account_id)
-        .ok_or_else(|| format!("Account not found: {account_id}"))?;
-    let provider = account.provider.clone();
-    let was_active = match provider {
-        AccountProvider::Codex => store.active_account_id.as_deref() == Some(account_id.as_str()),
-        AccountProvider::Claude => {
-            store.active_claude_account_id.as_deref() == Some(account_id.as_str())
-        }
-    };
-
-    if was_active && provider == AccountProvider::Claude {
-        crate::auth::switcher::write_claude_session(None).map_err(|e| e.to_string())?;
-    }
-    if was_active && provider == AccountProvider::Codex {
-        // A running Codex holds the tokens in memory and may refresh them.
-        tokio::task::spawn_blocking(|| {
-            let (pids, _) = snapshot_restart_target()?;
-            terminate_codex_processes(&pids)
-        })
-        .await.map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())?;
-        let path = get_codex_auth_file().map_err(|e| e.to_string())?;
-        if path.exists() {
-            fs::remove_file(&path).map_err(|e| e.to_string())?;
-        }
-    }
-
-    let _ = crate::backups::create("before-delete");
-    remove_account(&account_id).map_err(|e| e.to_string())?;
-
-    if was_active {
-        // remove_account points "active" at another stored account, but no file
-        // was written for it — leave the slot empty until the fresh sign-in.
-        crate::auth::with_store(|store| {
-            match provider {
-                AccountProvider::Codex => store.active_account_id = None,
-                AccountProvider::Claude => store.active_claude_account_id = None,
+    super::run_blocking(move || {
+        let mut rollback = None;
+        let result = crate::auth::storage::remove_with_session(&account_id, |store| {
+            let codex = store.active_account_id.as_deref() == Some(&account_id);
+            let claude = store.active_claude_account_id.as_deref() == Some(&account_id);
+            if !codex && !claude { return Ok(()); }
+            let path = if codex {
+                let (pids, _) = snapshot_restart_target()?;
+                terminate_codex_processes(&pids)?;
+                get_codex_auth_file()?
+            } else {
+                crate::auth::switcher::get_claude_credentials_file()?
+            };
+            if path.try_exists()? {
+                let bytes = fs::read(&path)?;
+                if codex { fs::remove_file(&path)?; }
+                else { crate::auth::switcher::write_claude_session(None)?; }
+                rollback = Some((path, bytes));
             }
-            Ok(((), true))
-        })
-        .map_err(|e| e.to_string())?;
-    }
-    Ok(())
+            Ok(())
+        });
+        if let Err(error) = result {
+            if let Some((path, bytes)) = rollback {
+                crate::auth::storage::replace_private_file(&path, &bytes)
+                    .map_err(|e| format!("{error:#}. Не удалось восстановить сессию: {e}"))?;
+            }
+            return Err(format!("{error:#}"));
+        }
+        Ok(())
+    }).await
 }
 
 /// Export minimal account config as a compact text string.

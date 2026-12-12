@@ -310,7 +310,17 @@ pub(crate) fn add_account_checked(account: StoredAccount, check_claude_tokens: b
 
 /// Remove an account by ID
 pub fn remove_account(account_id: &str) -> Result<()> {
+    remove_with_session(account_id, |_| Ok(()))
+}
+
+pub(crate) fn remove_with_session(
+    account_id: &str,
+    clear: impl FnOnce(&AccountsStore) -> Result<()>,
+) -> Result<()> {
     with_store(|store| {
+        anyhow::ensure!(store.accounts.iter().any(|a| a.id == account_id), "Account not found");
+        crate::backups::before_delete(store)?;
+        clear(store)?;
         let initial_len = store.accounts.len();
         store.accounts.retain(|a| a.id != account_id);
 
@@ -489,6 +499,7 @@ pub fn update_account_chatgpt_tokens(
 
         // A fresh login proves the account is alive again.
         account.extra.remove("deactivated_at");
+        account.extra.remove(StoredAccount::USAGE_FAILURE_KEY);
         account.extra.remove(StoredAccount::SIGN_IN_ISSUE_KEY);
 
         if let Some(new_email) = email {
@@ -564,18 +575,21 @@ pub(crate) fn update_usage_batch(observed: &[StoredAccount], usage: &[UsageInfo]
 fn persist_usage_snapshot(store: &mut AccountsStore, observed: &StoredAccount, usage: &UsageInfo) -> bool {
     let issue = match usage.error_kind.as_deref() {
         Some(kind @ ("auth_revoked" | "auth_expired" | "unreachable" | "forbidden")) => Some(kind),
-        _ if usage.from_cache == Some(true) && usage.error.is_none() => Some("stale"),
+        _ if matches!(observed.auth_data, AuthData::ChatGPT { .. }) && usage.from_cache == Some(true) && usage.error.is_none() => Some("stale"),
         _ => None,
-    }.filter(|_| matches!(observed.auth_data, AuthData::ChatGPT { .. }));
+    };
     let fresh = usage.error.is_none() && usage.from_cache != Some(true) && usage.rate_limited != Some(true);
-    if issue.is_none() && !fresh {
+    if issue.is_none() && !fresh && (usage.error.is_none() || usage.rate_limited == Some(true) || usage.from_cache == Some(true)) {
         return false;
     }
     let Some(account) = store.accounts.iter_mut().find(|a| a.id == observed.id) else {
         return false;
     };
     // A reply about the previous session must not overwrite the new session's status.
-    account.auth_data == observed.auth_data && apply_usage_snapshot(account, usage, issue, fresh)
+    account.auth_data == observed.auth_data
+        && account.cached_usage_updated_at == observed.cached_usage_updated_at
+        && account.extra.get(StoredAccount::SIGN_IN_ISSUE_KEY) == observed.extra.get(StoredAccount::SIGN_IN_ISSUE_KEY)
+        && apply_usage_snapshot(account, usage, issue, fresh)
 }
 
 fn apply_usage_snapshot(account: &mut StoredAccount, usage: &UsageInfo, issue: Option<&str>, fresh: bool) -> bool {
@@ -590,8 +604,13 @@ fn apply_usage_snapshot(account: &mut StoredAccount, usage: &UsageInfo, issue: O
         return true;
     }
     if !fresh {
+        // Preserve the last good figures privately, but never advertise them as current.
+        if usage.error.is_some() && !account.extra.contains_key(key) {
+            return account.extra.insert(StoredAccount::USAGE_FAILURE_KEY.into(), true.into()).is_none();
+        }
         return false;
     }
+    account.extra.remove(StoredAccount::USAGE_FAILURE_KEY);
     account.extra.remove(key);
     if let Some(plan) = usage.plan_type.as_ref().filter(|plan| !plan.is_empty()) {
         account.plan_type = Some(plan.clone());
@@ -677,6 +696,7 @@ pub fn sync_codex_tokens_from_file(account_id: &str) -> Result<()> {
 
                     if changed {
                         if *access_token != tokens.access_token {
+                            account.extra.remove(StoredAccount::USAGE_FAILURE_KEY);
                             account.extra.remove(StoredAccount::SIGN_IN_ISSUE_KEY);
                         }
                         *id_token = tokens.id_token;
@@ -754,6 +774,14 @@ mod tests {
         let mut quota = UsageInfo::empty(account.id.clone());
         quota.primary_used_percent = Some(25.0);
         assert!(apply_usage_snapshot(&mut account, &quota, None, true));
+        let unavailable = UsageInfo::error(account.id.clone(), "offline".into());
+        assert!(apply_usage_snapshot(&mut account, &unavailable, None, false));
+        let raw = serde_json::to_string(&account).unwrap();
+        account = serde_json::from_str(&raw).unwrap();
+        assert!(account.extra.contains_key(StoredAccount::USAGE_FAILURE_KEY));
+        assert_eq!(account.cached_usage.as_ref(), Some(&quota));
+        assert!(apply_usage_snapshot(&mut account, &quota, None, true));
+        assert!(!account.extra.contains_key(StoredAccount::USAGE_FAILURE_KEY));
         let checked_at = account.cached_usage_updated_at;
 
         assert!(apply_usage_snapshot(&mut account, &quota, Some("auth_revoked"), false));

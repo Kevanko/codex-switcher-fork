@@ -129,7 +129,7 @@ export function isRateLimitedUsage(account: AccountWithUsage): boolean {
 
 /** Parked Codex account whose saved sign-in aged out: its figures are old and it needs a login. */
 export function isStaleLogin(account: AccountWithUsage): boolean {
-  return account.provider === "codex" && !account.is_active && Boolean(account.usage?.from_cache) && !account.usage?.error;
+  return account.provider === "codex" && (account.last_sign_in_issue === "stale" || (Boolean(account.usage?.from_cache) && !account.usage?.error));
 }
 
 export function needsCodexSignIn(account: AccountWithUsage): boolean {
@@ -161,31 +161,13 @@ export function getSubscriptionSortGroup(account: AccountWithUsage, signInNeeded
   return plan.tone === "free" && isSubscriptionEnded(account) ? 0 : 1;
 }
 
-export function getAccountHealthTone(account: AccountWithUsage): "success" | "warning" | "danger" | "muted" {
-  if (account.usage?.error) return isRateLimitedUsage(account) ? "warning" : "danger";
-  if (isStaleLogin(account)) return "warning";
-  const r = getRemainingPercent(account);
-  if (r === null) return "muted";
-  if (r <= 0) return "danger";
-  if (r <= NEAR_LIMIT_REMAINING_THRESHOLD) return "warning";
-  return "success";
-}
-
 export function getRowStatus(account: AccountWithUsage): StatusFilter {
   if (account.usage?.error && !isRateLimitedUsage(account)) return "error";
   // Not "ready": the old figures say nothing about whether it signs in.
-  if (needsCodexSignIn(account)) return "error";
+  if (account.deactivated || account.last_sign_in_issue || needsCodexSignIn(account)) return "error";
   const r = getRemainingPercent(account);
   if (r !== null && r <= 0) return "limit";
   return "ready";
-}
-
-// Name colour follows how much is usable: plenty / running low / nothing left.
-export function getNameTone(remaining: number | null): "ok" | "warn" | "bad" | "" {
-  if (remaining === null) return "";
-  if (remaining <= 0) return "bad";
-  if (remaining <= 30) return "warn";
-  return "ok";
 }
 
 export function getMeterTone(remaining: number | null): string {
@@ -195,18 +177,9 @@ export function getMeterTone(remaining: number | null): string {
   return "green";
 }
 
-export function getDotColor(tone: "success" | "warning" | "danger" | "muted"): string {
-  if (tone === "success") return "var(--ok)";
-  if (tone === "warning") return "var(--warn)";
-  if (tone === "danger") return "var(--bad)";
-  return "var(--text-3)";
-}
-
-export function getBarClass(tone: "success" | "warning" | "danger" | "muted"): string {
-  if (tone === "warning") return "dcard-bar dcard-bar--warn";
-  if (tone === "danger") return "dcard-bar dcard-bar--bad";
-  if (tone === "success") return "dcard-bar dcard-bar--ok";
-  return "dcard-bar dcard-bar--accent";
+export function resetColor(remaining: number | null): string | undefined {
+  if (remaining === null) return undefined;
+  return remaining <= 0 ? "var(--bad)" : remaining <= 30 ? "var(--warn)" : undefined;
 }
 
 export function getActiveResetItems(account: AccountWithUsage, locale: Locale) {

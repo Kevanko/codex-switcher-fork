@@ -17,7 +17,7 @@ export const LOOK_COLORS = [
   { id: "slate",  hex: "#8b95a1" },
 ] as const;
 
-export type LookColorId = (typeof LOOK_COLORS)[number]["id"];
+export type LookColorId = (typeof LOOK_COLORS)[number]["id"] | `#${string}`;
 
 /** Keys into the icon map that App.tsx renders. Silhouettes chosen to stay
  *  distinguishable at 13px, where fine detail disappears. */
@@ -26,6 +26,7 @@ export const LOOK_ICONS = [
   "shield", "bot", "cat", "ghost",
   "coffee", "code", "cpu", "music",
   "leaf", "anchor", "gamepad", "briefcase",
+  "moon", "sun", "cloud", "diamond", "bolt", "terminal", "book", "mountain",
 ] as const;
 
 export type LookIconId = (typeof LOOK_ICONS)[number];
@@ -33,11 +34,13 @@ export type LookIconId = (typeof LOOK_ICONS)[number];
 export interface AccountLook {
   color?: LookColorId;
   icon?: LookIconId;
+  mark?: string;
 }
 
 const STORAGE_KEY = "codex-switcher-account-looks";
 
 export function colorHex(id: LookColorId | undefined): string | null {
+  if (typeof id === "string" && /^#[0-9a-f]{6}$/i.test(id)) return id;
   return LOOK_COLORS.find((color) => color.id === id)?.hex ?? null;
 }
 
@@ -52,9 +55,10 @@ export function loadAccountLooks(): Record<string, AccountLook> {
     const clean: Record<string, AccountLook> = {};
     for (const [id, value] of Object.entries(parsed as Record<string, AccountLook>)) {
       const look: AccountLook = {};
-      if (value?.color && LOOK_COLORS.some((c) => c.id === value.color)) look.color = value.color;
+      if (value?.color && colorHex(value.color)) look.color = value.color;
       if (value?.icon && (LOOK_ICONS as readonly string[]).includes(value.icon)) look.icon = value.icon;
-      if (look.color || look.icon) clean[id] = look;
+      if (validMark(value?.mark)) { look.mark = value.mark; delete look.icon; }
+      if (look.color || look.icon || look.mark) clean[id] = look;
     }
     return clean;
   } catch {
@@ -68,4 +72,11 @@ export function saveAccountLooks(looks: Record<string, AccountLook>): void {
   } catch {
     // Private mode or blocked storage: the marks are cosmetic, carry on without.
   }
+}
+
+
+// One emoji (including joined emoji), or a short monogram. Rendered only as text.
+export function validMark(value: unknown): value is string {
+  return typeof value === "string" && value.length <= 32 &&
+    /^(?:[\p{L}\p{N}]{1,2}|\p{Regional_Indicator}{2}|\p{Extended_Pictographic}[\uFE0F\p{Emoji_Modifier}]*(?:\u200D\p{Extended_Pictographic}[\uFE0F\p{Emoji_Modifier}]*)*)$/u.test(value);
 }

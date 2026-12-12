@@ -49,6 +49,17 @@ pub fn create(reason: &str) -> Result<BackupInfo> {
     with_store(|store| Ok((snapshot(store, reason, None)?, false)))
 }
 
+/// A destructive operation may only proceed after a readable, matching snapshot.
+pub(crate) fn before_delete(store: &AccountsStore) -> Result<()> {
+    (|| -> Result<()> {
+        let info = snapshot(store, "before-delete", None)?;
+        let bytes = fs::read(folder(&info.id)?.join(ACCOUNTS))?;
+        let saved = crate::auth::credential_storage::decode(&bytes)?;
+        anyhow::ensure!(serde_json::to_value(saved)? == serde_json::to_value(store)?, "Snapshot mismatch");
+        Ok(())
+    })().context("Удаление отменено. Не удалось проверить резервную копию")
+}
+
 pub(crate) fn snapshot_on_startup() -> Result<()> {
     with_store(|store| {
         {
@@ -286,7 +297,7 @@ pub(crate) fn merge(store: &mut AccountsStore, restored: AccountsStore) -> bool 
         for (key, value) in old.extra {
             // These flags describe the login at snapshot time. An absent flag in
             // the live profile can mean a later sign-in cleared it.
-            if key == crate::types::StoredAccount::SIGN_IN_ISSUE_KEY || key == crate::api::usage::DEACTIVATED_KEY {
+            if key == crate::types::StoredAccount::USAGE_FAILURE_KEY || key == crate::types::StoredAccount::SIGN_IN_ISSUE_KEY || key == crate::api::usage::DEACTIVATED_KEY {
                 continue;
             }
             if current.extra.get(&key).is_none_or(Value::is_null) {
@@ -376,6 +387,33 @@ mod tests {
             "auth_mode": "api_key", "auth_data": {"type": "api_key", "key": key},
             "created_at": "2026-11-12T00:00:00Z"
         })
+    }
+
+    // Refuse to touch the live session until the backup can be read back.
+    #[test]
+    fn deletion_requires_a_restorable_snapshot_before_clearing_session() -> Result<()> {
+        let _env = crate::TEST_ENV.lock().unwrap_or_else(|poison| poison.into_inner());
+        let fixture = tempfile::tempdir()?;
+        let _home = HomeGuard::set(fixture.path());
+        let path = fixture.path().join(ACCOUNTS);
+        let store = json!({"version": 1, "accounts": [account("fixture", "test-key")],
+            "active_account_id": "fixture"});
+        fs::write(&path, serde_json::to_vec(&store)?)?;
+        let blocked = fixture.path().join("backups");
+        fs::write(&blocked, b"not a directory")?;
+        let failed = crate::auth::remove_with_session("fixture", |_| panic!("session cleared before backup"));
+        assert!(failed.is_err());
+        assert_eq!(crate::auth::load_accounts()?.active_account_id.as_deref(), Some("fixture"));
+        fs::remove_file(blocked)?;
+        crate::auth::remove_with_session("fixture", |_| {
+            let backup = ids(&root()?)?.into_iter().find(|id| id.ends_with("-before-delete")).unwrap();
+            let saved = crate::auth::credential_storage::decode(&fs::read(folder(&backup)?.join(ACCOUNTS))?)?;
+            assert_eq!(saved.accounts[0].id, "fixture");
+            Ok(())
+        })?;
+        let after = crate::auth::load_accounts()?;
+        assert!(after.accounts.is_empty() && after.active_account_id.is_none());
+        Ok(())
     }
 
     #[test]

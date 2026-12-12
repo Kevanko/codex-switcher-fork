@@ -2,14 +2,12 @@ import { type AccountWithUsage } from "../types";
 import { type AccountLook, colorHex } from "../lib/accountLooks";
 import { type Locale, locale_label, type AppText } from "../i18n";
 import {
-  getAccountHealthTone,
   getRemainingPercent,
   needsCodexSignIn,
   isSubscriptionEnded,
   getDisplayedPlan,
-  getDotColor,
   getActiveResetItems,
-  getNameTone,
+  resetColor,
   PlanMark,
   describeFault,
   ResetBadge,
@@ -25,20 +23,21 @@ import {
   type CSSProperties,
   useRef,
   useState,
-  useEffect,
+  useEffect, useLayoutEffect,
 } from "react";
-import { LookIcon, LookPicker } from "./AccountLookPicker";
+import { ProfileMark, LookPicker } from "./AccountLookPicker";
 import { useAccountClock } from "../hooks/useAccountClock";
 import {
   Ban,
   KeyRound,
   ShieldCheck,
+  Check,
   Mail,
   Zap,
   PencilLine,
   RefreshCcw,
   Copy,
-  FileJson,
+  Share2,
   Eye,
   EyeOff,
   Trash2,
@@ -66,15 +65,12 @@ export function AccountListRow({
   locale: Locale;
 }) {
   useAccountClock();
-  const tone = getAccountHealthTone(account);
   const remaining = getRemainingPercent(account);
   const signInNeeded = needsCodexSignIn(account);
   const subscriptionEnded = isSubscriptionEnded(account);
   const planVisual = getDisplayedPlan(account, signInNeeded);
   const dead = isAccountDead(account);
   const fault = getAccountFault(account);
-  const dotColor = signInNeeded ? "var(--text-3)" : account.is_active ? "var(--accent)" : getDotColor(tone);
-  const isPulse = !signInNeeded && (account.is_active || tone === "warning") && !dead;
   const tint = signInNeeded ? undefined : colorHex(look?.color);
   const windows = signInNeeded ? [] : getActiveResetItems(account, locale);
 
@@ -92,11 +88,13 @@ export function AccountListRow({
         "acc-row",
         selected ? "is-selected" : "",
         isActiveAcc ? "is-active-acc" : "",
+        remaining === 0 && !fault && !signInNeeded && !isRateLimitedUsage(account) ? "is-exhausted" : "",
         dead && !signInNeeded ? "is-dead" : "",
         signInNeeded ? "is-signin-needed" : "",
         fault === "deactivated" ? "is-deactivated" : "",
         !planVisual.premium && !dead ? "is-free" : "",
       ].join(" ")}
+      title={account.name}
       data-tier={!signInNeeded && planVisual.premium && planVisual.colorVar ? planVisual.tone : undefined}
       data-tinted={tint ? "" : undefined}
       style={tint ? ({ "--tint": tint } as CSSProperties) : undefined}
@@ -113,16 +111,10 @@ export function AccountListRow({
       }}
       onContextMenu={onContextMenu}
     >
-      <span className="acc-gutter">
-        <span
-          className={"st-dot" + (isPulse ? " st-dot--pulse" : "")}
-          style={{ width: 7, height: 7, background: dotColor, color: dotColor }}
-        />
-      </span>
+      <ProfileMark look={look} />
       <span className="acc-main">
         <span className="acc-top">
-          {!signInNeeded && <LookIcon icon={look?.icon} color={tint} />}
-          <span className={(!signInNeeded && !dead && planVisual.premium ? "acc-name acc-name--" + getNameTone(remaining) : "acc-name")}>{account.name}</span>
+          <span className="acc-name" data-paid={planVisual.premium && !subscriptionEnded && !dead && !signInNeeded || undefined}>{account.name}</span>
           <PlanMark locale={locale} plan={planVisual} lapsed={subscriptionEnded} />
           {fault === "deactivated" && (
             <span className="acc-closed" title={describeFault("deactivated", locale).detail}>
@@ -146,7 +138,9 @@ export function AccountListRow({
               <Mail size={12} />
             </span>
           ))}
-          {isActiveAcc && <span className="acc-active-tag">{locale_label("активен", "active", locale)}</span>}
+          {isActiveAcc && <span className="acc-active-tag" title={locale_label("Активный аккаунт", "Active account", locale)}>
+            <Check size={12} aria-hidden="true" /><span>{locale_label("активен", "active", locale)}</span>
+          </span>}
         </span>
         {account.email && (
           <span className="acc-sub">{maskEmail(account.email)}</span>
@@ -172,10 +166,10 @@ export function AccountListRow({
         ) : (
           <>
             {/* Compact density: just the tightest remaining %. */}
-            <span className="acc-pct" style={{ color: remaining !== null && remaining <= 0 ? "var(--bad)" : remaining !== null && remaining <= 15 ? "var(--warn)" : "var(--text)" }}>
+            <span className="acc-pct">
               {remaining !== null ? `${Math.round(remaining)}%` : "—"}
             </span>
-            <span className="acc-pct-r">
+            <span className="acc-pct-r" style={{ color: resetColor(remaining) }}>
               {shortCountdown(windows.filter((w) => w.resetsAt).sort((a, b) => (a.remaining ?? 100) - (b.remaining ?? 100))[0]?.resetsAt, locale)}
             </span>
             {/* Otherwise one thin line per quota window: 5h, weekly, monthly… */}
@@ -183,16 +177,15 @@ export function AccountListRow({
               {windows.length === 0 ? (
                 <span className="acc-win-p" style={{ color: "var(--text-3)" }}>—</span>
               ) : windows.map((w) => {
-                // One exhausted window shuts the whole account: the other bars burn red too.
                 const blocked = remaining !== null && remaining <= 0;
                 const burning = blocked && (w.remaining ?? 0) > 0;
                 return (
-                <span key={w.key} className={"acc-win" + (burning ? " is-blocked" : "")} title={burning ? locale_label("недоступно: другой лимит исчерпан", "unavailable: another limit is used up", locale) : w.label}>
+                <span key={w.key} className="acc-win" title={burning ? locale_label("недоступно: другой лимит исчерпан", "unavailable: another limit is used up", locale) : w.label}>
                   <span className="acc-win-l">{w.short}</span>
                   <span className="acc-win-bars">
                     <span className="meter acc-win-m">
                       <span
-                        className={"meter-fill meter-fill--" + (blocked ? "red" : getMeterTone(w.remaining)) + (burning ? " is-burning" : "")}
+                        className={"meter-fill meter-fill--" + getMeterTone(w.remaining)}
                         style={{ width: Math.max(2, w.remaining ?? 0) + "%" }}
                       />
                     </span>
@@ -202,10 +195,10 @@ export function AccountListRow({
                       </span>
                     )}
                   </span>
-                  <span className="acc-win-p" style={{ color: blocked ? "var(--bad)" : w.remaining !== null && w.remaining <= 15 ? "var(--warn)" : undefined }}>
+                  <span className="acc-win-p">
                     {w.remaining !== null ? `${Math.round(w.remaining)}%` : "—"}
                   </span>
-                  <span className="acc-win-r" title={w.resetsAt ? locale_label("сброс ", "resets ", locale) + formatResetAt(w.resetsAt, locale) : undefined}>
+                  <span className="acc-win-r" style={{ color: resetColor(w.remaining) }} title={w.resetsAt ? locale_label("сброс ", "resets ", locale) + formatResetAt(w.resetsAt, locale) : undefined}>
                     {shortCountdown(w.resetsAt, locale)}
                   </span>
                 </span>
@@ -263,14 +256,21 @@ export function AccountContextMenu({
   const [pos, setPos] = useState({ left: x, top: y });
 
   // Flip the menu back inside the window when it is opened near an edge.
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
-    const { width, height } = el.getBoundingClientRect();
-    setPos({
-      left: Math.max(6, Math.min(x, window.innerWidth - width - 6)),
-      top: Math.max(6, Math.min(y, window.innerHeight - height - 6)),
-    });
+    const place = () => {
+      const { width, height } = el.getBoundingClientRect();
+      setPos({
+        left: Math.max(6, Math.min(x, window.innerWidth - width - 6)),
+        top: Math.max(6, Math.min(y, window.innerHeight - height - 6)),
+      });
+    };
+    place();
+    const observer = new ResizeObserver(place);
+    observer.observe(el);
+    window.addEventListener("resize", place);
+    return () => { observer.disconnect(); window.removeEventListener("resize", place); };
   }, [x, y]);
 
   useEffect(() => {
@@ -305,7 +305,7 @@ export function AccountContextMenu({
           <Copy size={14} /> {t.account.copyEmail}
         </button>
         <button type="button" className="ctx-item" role="menuitem" onClick={run(onCopyJson)}>
-          <FileJson size={14} /> {locale_label("Передать аккаунт", "Share account", locale)}
+          <Share2 size={14} /> {locale_label("Передать аккаунт", "Share account", locale)}
         </button>
         <button type="button" className="ctx-item" role="menuitem" disabled={!account.email} onClick={run(onToggleMask)}>
           {masked ? <Eye size={14} /> : <EyeOff size={14} />}

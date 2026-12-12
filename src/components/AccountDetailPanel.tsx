@@ -29,7 +29,6 @@ import { invokeBackend, isTauriRuntime } from "../lib/platform";
 import { type AccountLook, colorHex } from "../lib/accountLooks";
 import { type Locale, type AppText, locale_label } from "../i18n";
 import {
-  getAccountHealthTone,
   getRemainingPercent,
   canAutoSignIn,
   needsCodexSignIn,
@@ -38,9 +37,8 @@ import {
   isSubscriptionEnded,
   getActiveResetItems,
   formatAuthTokenCountdown,
-  getDotColor,
-  getBarClass,
-  getNameTone,
+  resetColor,
+  getMeterTone,
   PlanMark,
   isRateLimitedUsage,
   isStaleLogin,
@@ -50,7 +48,7 @@ import {
   formatLastUsed,
 } from "../lib/accountPresentation";
 import { isAccountDead, getAccountFault, hasRecoverableAuthError } from "../lib/usageModel";
-import { LookIcon } from "./AccountLookPicker";
+import { LookButton } from "./AccountLookPicker";
 import { useAccountClock } from "../hooks/useAccountClock";
 
 
@@ -192,25 +190,45 @@ function TotpRow({ account, locale }: { account: AccountWithUsage; locale: strin
       setCode(null);
       return;
     }
-    let cancelled = false;
+    let generation = 0;
     let timer: number | undefined;
-    const load = () => {
-      invokeBackend<{ code: string; remaining: number }>("get_totp_code", { accountId: account.id })
-        .then((next) => {
-          if (cancelled) return;
-          setCode({ value: next.code, until: Date.now() + next.remaining * 1000 });
-          timer = window.setTimeout(load, next.remaining * 1000 + 200);
-        })
-        .catch((error) => {
-          if (!cancelled) setMsg(String(error));
-        });
-    };
-    load();
-    const ticker = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => {
-      cancelled = true;
+    let ticker: number | undefined;
+    const stop = () => {
+      generation++;
       window.clearTimeout(timer);
       window.clearInterval(ticker);
+    };
+    const sync = () => {
+      stop();
+      setNow(Date.now());
+      if (document.hidden || !document.hasFocus()) {
+        setCode(null);
+        return;
+      }
+      const current = generation;
+      const load = () => {
+        invokeBackend<{ code: string; remaining: number }>("get_totp_code", { accountId: account.id })
+          .then(next => {
+            if (current !== generation) return;
+            setCode({ value: next.code, until: Date.now() + next.remaining * 1000 });
+            timer = window.setTimeout(load, next.remaining * 1000 + 200);
+          })
+          .catch(error => {
+            if (current === generation) setMsg(String(error));
+          });
+      };
+      load();
+      ticker = window.setInterval(() => setNow(Date.now()), 1000);
+    };
+    sync();
+    window.addEventListener("focus", sync);
+    window.addEventListener("blur", sync);
+    document.addEventListener("visibilitychange", sync);
+    return () => {
+      stop();
+      window.removeEventListener("focus", sync);
+      window.removeEventListener("blur", sync);
+      document.removeEventListener("visibilitychange", sync);
     };
   }, [account.id, hasKey]);
 
@@ -251,6 +269,7 @@ function TotpRow({ account, locale }: { account: AccountWithUsage; locale: strin
 export function AccountDetailPanel({
   account,
   look,
+  onLookChange,
   masked,
   onToggleMask,
   onCopyEmail,
@@ -275,6 +294,7 @@ export function AccountDetailPanel({
 }: {
   account: AccountWithUsage;
   look: AccountLook | undefined;
+  onLookChange: (look: AccountLook) => void;
   masked: boolean;
   onToggleMask: () => void;
   onCopyEmail: () => void;
@@ -345,7 +365,6 @@ export function AccountDetailPanel({
     void onRename(trimmed).catch(() => setNameDraft(account.name));
   };
 
-  const tone = getAccountHealthTone(account);
   const remaining = getRemainingPercent(account);
   const signInNeeded = needsCodexSignIn(account);
   const planVisual = getDisplayedPlan(account, signInNeeded);
@@ -355,6 +374,9 @@ export function AccountDetailPanel({
   const faultText = fault ? describeFault(fault, locale) : null;
   const subscriptionEnded = isSubscriptionEnded(account);
   const resetItems = signInNeeded ? [] : getActiveResetItems(account, locale);
+  const exhausted = resetItems.filter(item => item.remaining === 0);
+  const resetAt = exhausted.length && exhausted.every(item => item.resetsAt)
+    ? Math.max(...exhausted.map(item => item.resetsAt!)) : null;
   const tokenExpiry = formatAuthTokenCountdown(account.auth_token_expires_at, locale);
   const needsReauth = account.auth_mode === "chat_g_p_t" && hasRecoverableAuthError(account.usage);
   const canStartSignIn = canAutoSignIn(account);
@@ -372,8 +394,6 @@ export function AccountDetailPanel({
     return u.slice(0, 2) + "•".repeat(Math.max(3, u.length - 2)) + "@" + d;
   };
 
-  const dotColor = signInNeeded ? "var(--text-3)" : account.is_active ? "var(--accent)" : getDotColor(tone);
-  const barClass = signInNeeded ? "dcard-bar" : getBarClass(account.is_active ? "success" : tone);
 
   const limitLevel = account.claude_rate_limit_tier;
 
@@ -386,14 +406,10 @@ export function AccountDetailPanel({
         data-tinted={!signInNeeded && colorHex(look?.color) ? "" : undefined}
         style={colorHex(look?.color) ? ({ "--tint": colorHex(look?.color) } as CSSProperties) : undefined}
       >
-        <div className={barClass} />
+        <div className="dcard-bar" />
 
         <div className="dhead">
-          {!account.is_active && <span
-            className="st-dot"
-            style={{ width: 9, height: 9, marginTop: 7, background: dotColor, color: dotColor, flexShrink: 0 }}
-          />}
-
+          <LookButton look={look} ru={locale === "ru"} onChange={onLookChange} />
           <div className="dhead-main">
             <div className="dhead-eyebrow">
               {account.is_active
@@ -415,14 +431,13 @@ export function AccountDetailPanel({
                 />
               ) : (
                 <span className="dhead-name-row">
-                  {!signInNeeded && <LookIcon icon={look?.icon} size={18} color={colorHex(look?.color)} />}
                   <button
                     type="button"
                     className="dhead-name-btn"
                     onClick={() => setEditingName(true)}
                     title={t.account.rename}
                   >
-                    <span className={!signInNeeded && !dead && getNameTone(remaining) ? "acc-name--" + getNameTone(remaining) : undefined}>{account.name}</span>
+                    <span data-paid={planVisual.premium && !subscriptionEnded && !dead && !signInNeeded || undefined}>{account.name}</span>
                     <PencilLine size={15} className="edit-pencil" />
                   </button>
                 </span>
@@ -535,7 +550,9 @@ export function AccountDetailPanel({
         {!signInNeeded && !account.usage?.error && !fault && !needsReauth && remaining !== null && remaining <= 0 && (
           <div className="banner banner--warn">
             <AlertTriangle size={17} />
-            <div className="banner-txt">{t.account.criticalLimit} — {t.account.waitingUsage}</div>
+            <div className="banner-txt">{locale_label("Лимит исчерпан", "Limit reached", locale)}
+              {resetAt && locale_label(" · сброс через ", " · resets in ", locale) + formatResetCountdown(resetAt, locale)}
+            </div>
           </div>
         )}
 
@@ -558,7 +575,7 @@ export function AccountDetailPanel({
                 <div key={item.key} className="limit-item">
                   <div className="limit-top">
                     <span className="limit-label">{item.label}</span>
-                    <span className="limit-pct" style={{ color: item.tone === "danger" || (remaining !== null && remaining <= 0) ? "var(--bad)" : item.tone === "warning" ? "var(--warn)" : "var(--text)" }}>
+                    <span className="limit-pct">
                       {item.remaining !== null ? `${Math.round(item.remaining)}%` : "—"}
                       <span className="limit-pct-sub">{locale_label("осталось", "left", locale)}</span>
                     </span>
@@ -566,7 +583,7 @@ export function AccountDetailPanel({
                   <span className="meter" style={{ height: 6 }}>
                     {/* Fill = remaining (drains as used), matching the % label and the list-row meter. */}
                     <span
-                      className={"meter-fill meter-fill--" + (item.tone === "danger" || (remaining !== null && remaining <= 0) ? "red" : item.tone === "warning" ? "amber" : "accent") + (remaining !== null && remaining <= 0 && (item.remaining ?? 0) > 0 ? " is-burning" : "")}
+                      className={"meter-fill meter-fill--" + getMeterTone(item.remaining)}
                       style={{ width: (item.remaining !== null ? Math.min(100, Math.max(2, item.remaining)) : 2) + "%" }}
                     />
                   </span>
@@ -579,14 +596,14 @@ export function AccountDetailPanel({
                     </span>
                   )}
                   {item.resetsAt && (
-                    <div className="limit-eta">
+                    <div className="limit-eta" style={{ color: resetColor(item.remaining) }}>
                       <Clock size={12} /> {locale_label("сброс через", "resets in", locale)} {formatResetCountdown(item.resetsAt, locale)}
                       <span className="limit-eta-at">· {formatResetAt(item.resetsAt, locale)}</span>
                     </div>
                   )}
                 </div>
               )) : (
-                <div style={{ color: "var(--text-3)", fontFamily: "var(--mono)", fontSize: 12 }}>
+                <div style={{ color: "var(--text-3)", fontFamily: "var(--mono)", fontSize: "calc(12px * var(--fz, 1))" }}>
                   {t.account.waitingUsage}
                 </div>
               )}

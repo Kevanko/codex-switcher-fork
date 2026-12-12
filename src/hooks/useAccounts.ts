@@ -7,7 +7,7 @@ import type {
   ImportAccountsSummary,
   MailCode,
 } from "../types";
-import { invokeBackend, type FileSource } from "../lib/platform";
+import { invokeBackend, isTauriRuntime, type FileSource } from "../lib/platform";
 
 type SignInIssue = NonNullable<AccountInfo["last_sign_in_issue"]>;
 
@@ -48,10 +48,11 @@ function hydrateAccountUsage(account: AccountInfo): AccountWithUsage {
   const isCodexOAuth = account.provider === "codex" && account.auth_mode === "chat_g_p_t";
   const expiry = Date.parse(account.auth_token_expires_at ?? "");
   const lastFetch = Date.parse(account.cached_usage_updated_at ?? "");
-  const issue = isCodexOAuth && (account.last_sign_in_issue ??
-    (!account.is_active && expiry <= Date.now() && !(lastFetch >= expiry) ? "stale" : null));
+  const issue = account.last_sign_in_issue ??
+    (isCodexOAuth && !account.is_active && expiry <= Date.now() && !(lastFetch >= expiry) ? "stale" : null);
   return {
     ...account,
+    last_sign_in_issue: issue,
     usage: issue ? usageWithSignInIssue(account, issue) : account.cached_usage ?? undefined,
     usageLoading: false,
   };
@@ -59,8 +60,8 @@ function hydrateAccountUsage(account: AccountInfo): AccountWithUsage {
 
 function applyUsageResult(account: AccountWithUsage, usage: UsageInfo): AccountWithUsage {
   const codexOAuth = account.provider === "codex" && account.auth_mode === "chat_g_p_t";
-  const previousIssue = codexOAuth ? getSignInIssue(account.usage) : null;
-  const nextIssue = codexOAuth ? getSignInIssue(usage) : null;
+  const previousIssue = account.last_sign_in_issue ?? (codexOAuth ? getSignInIssue(account.usage) : null);
+  const nextIssue = codexOAuth || usage.error ? getSignInIssue(usage) : null;
   const fresh = !usage.error && !usage.from_cache && !usage.rate_limited;
   if (previousIssue && !fresh && (!nextIssue || nextIssue === "stale") && usage.error_kind !== "deactivated") {
     return { ...account, usageWarning: Boolean(usage.rate_limited), usageLoading: false };
@@ -193,7 +194,7 @@ export function useAccounts() {
           );
           return accountList.map((a) => {
             const hydrated = hydrateAccountUsage(a);
-            const preserved = a.id === renewedAccountId ? undefined : usageMap.get(a.id);
+            const preserved = a.id === renewedAccountId || hydrated.last_sign_in_issue || a.deactivated || a.cached_usage?.error ? undefined : usageMap.get(a.id);
             return {
               ...hydrated,
               usage: preserved?.usage ?? hydrated.usage,
@@ -217,7 +218,7 @@ export function useAccounts() {
   const refreshUsage = useCallback(
     async (
       accountList?: AccountInfo[] | AccountWithUsage[],
-      options?: { auto?: boolean }
+      options?: { auto?: boolean; onProgress?: (done: number, total: number) => void }
     ): Promise<RefreshSummary> => {
       const summary: RefreshSummary = { total: 0, ok: 0, failed: 0, cached: 0, rateLimited: 0 };
       try {
@@ -264,13 +265,36 @@ export function useAccounts() {
 
         const accountIds = [...new Set(list.map((account) => account.id))];
         const usageResults = new Map<string, UsageInfo>();
-        const request = invokeBackend<UsageInfo[]>("refresh_all_accounts_usage", { accountIds });
+        const completed = new Map<string, UsageInfo>();
+        options?.onProgress?.(0, accountIds.length);
+        const receive = (usage: UsageInfo) => {
+          const id = usage.account_id;
+          if (!attempts.has(id) || completed.has(id)) return;
+          completed.set(id, usage);
+          options?.onProgress?.(completed.size, accountIds.length);
+          if (!isCurrent(id)) return;
+          if (usage.rate_limited) usageBlockedUntilRef.current[id] = Date.now() + RATE_LIMIT_FRONTEND_BACKOFF_MS;
+          setAccounts(prev => prev.map(account => account.id !== id || !isCurrent(id)
+            ? account : applyUsageResult(account, usage)));
+        };
+        // Register every generation before awaiting the dynamic IPC import.
+        const request = (async () => {
+          if (!isTauriRuntime()) return invokeBackend<UsageInfo[]>("refresh_all_accounts_usage", { accountIds });
+          const { Channel } = await import("@tauri-apps/api/core");
+          const progress = new Channel<UsageInfo>();
+          progress.onmessage = receive;
+          try {
+            return await invokeBackend<UsageInfo[]>("refresh_usage_stream", { accountIds, progress });
+          } finally {
+            progress.onmessage = () => {};
+          }
+        })();
         const attempts = new Map<string, UsageAttempt>();
         const attemptStamp = Date.now();
         accountIds.forEach((id) => {
           const attempt: UsageAttempt = {
             generation: sessionGenRef.current[id] ?? 0,
-            result: async () => (await request).find((usage) => usage.account_id === id),
+            result: async () => completed.get(id) ?? (await request).find((usage) => usage.account_id === id),
           };
           attempts.set(id, attempt);
           usageInFlight.current.set(id, attempt);
@@ -293,6 +317,7 @@ export function useAccounts() {
         try {
           const results = await request;
           for (const usage of results) {
+            receive(usage);
             if (!isCurrent(usage.account_id)) continue;
             currentResults++;
             if (usage.error && isNetworkError(usage.error)) {
@@ -314,7 +339,6 @@ export function useAccounts() {
         }
 
         // If every request failed with a network error → we're offline.
-        // Don't overwrite account data with errors; just set the offline flag.
         if (networkErrorCount > 0 && networkErrorCount === currentResults) {
           setNetworkOffline(true);
         }
@@ -332,15 +356,10 @@ export function useAccounts() {
         // Errors, thrown requests and dropped stale answers all count as not refreshed.
         summary.failed = summary.total - summary.ok - summary.cached - summary.rateLimited;
 
-        setAccounts((prev) =>
-          prev.map((account) => {
-            if (!isCurrent(account.id)) return account;
-            const usage = usageResults.get(account.id);
-            // Failed in the background with older data on screen: stop the spinner anyway.
-            if (!usage) return { ...account, usageLoading: false };
-            return applyUsageResult(account, usage);
-          })
-        );
+        if (completed.size !== accountIds.length) {
+          setAccounts(prev => prev.map(account => isCurrent(account.id) && !completed.has(account.id)
+            ? { ...account, usageLoading: false } : account));
+        }
         return summary;
       } catch (err) {
         console.error("Failed to refresh usage:", err);
@@ -391,7 +410,7 @@ export function useAccounts() {
       if (isNetworkError(message)) {
         setNetworkOffline(true);
         setAccounts((prev) =>
-          prev.map((a) => a.id === accountId && isCurrent() ? { ...a, usageLoading: false } : a)
+          prev.map((a) => a.id === accountId && isCurrent() ? applyUsageResult(a, buildUsageError(accountId, message, a.plan_type ?? null)) : a)
         );
         throw err;
       }
@@ -399,7 +418,7 @@ export function useAccounts() {
       setAccounts((prev) =>
         prev.map((a) =>
           a.id === accountId && isCurrent()
-            ? { ...a, usage: a.usage ?? buildUsageError(accountId, message, a.plan_type ?? null), usageLoading: false }
+            ? applyUsageResult(a, buildUsageError(accountId, message, a.plan_type ?? null))
             : a
         )
       );
@@ -427,18 +446,38 @@ export function useAccounts() {
     }
   }, []);
 
-  const switchAccount = useCallback(
-    async (accountId: string) => {
-      try {
-        await invokeBackend("switch_account", { accountId });
-        sessionGenRef.current[accountId] = (sessionGenRef.current[accountId] ?? 0) + 1;
-        await loadAccounts(true, accountId);
-      } catch (err) {
-        throw err;
-      }
-    },
-    [loadAccounts]
-  );
+  const afterSwitch = useCallback(async (accountId: string, previousId?: string) => {
+    const ids = new Set(previousId ? [previousId, accountId] : [accountId]);
+    for (const id of ids) {
+      sessionGenRef.current[id] = (sessionGenRef.current[id] ?? 0) + 1;
+    }
+    const list = await loadAccounts(true, accountId);
+    // Keep quota requests off the critical path of switching.
+    const pair = list.filter(a => ids.has(a.id) && !a.deactivated &&
+      Date.now() >= (usageBlockedUntilRef.current[a.id] ?? 0));
+    if (pair.some(a => a.provider === "claude")) {
+      for (const a of pair) void refreshSingleUsage(a.id).catch(() => {});
+    } else if (pair.length) {
+      void refreshUsage(pair).catch(() => {});
+    }
+  }, [loadAccounts, refreshSingleUsage, refreshUsage]);
+
+  const switchAccount = useCallback(async (accountId: string) => {
+    const provider = accountsRef.current.find(a => a.id === accountId)?.provider;
+    const previous = accountsRef.current.find(a => a.provider === provider && a.is_active);
+    await invokeBackend("switch_account", { accountId });
+    await afterSwitch(accountId, previous?.id);
+  }, [afterSwitch]);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    const listener = import("@tauri-apps/api/event").then(({ listen }) =>
+      listen<string>("accounts-changed", ({ payload }) => {
+        const previous = accountsRef.current.find(a => a.provider === "codex" && a.is_active);
+        void afterSwitch(payload, previous?.id);
+      }));
+    return () => { void listener.then(dispose => dispose()); };
+  }, [afterSwitch]);
 
   const deleteAccount = useCallback(
     async (accountId: string) => {
