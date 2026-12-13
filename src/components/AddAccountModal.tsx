@@ -1,3 +1,4 @@
+import { WebmailButton } from "./WebmailButton";
 import { useEffect, useRef, useState } from "react";
 import { ModalDialog } from "./ModalDialog";
 import {
@@ -630,7 +631,7 @@ export function AddAccountModal({
                 </div>
               ) : !oauthPending && (
                 <div className="mail-box">
-                  <div className="mail-box-title"><Mail size={14} />{ru ? "Данные для входа (необязательно)" : "Sign-in details (optional)"}</div>
+                  <div className="mail-box-title"><Mail size={14} />{ru ? "Данные для входа (необязательно)" : "Sign-in details (optional)"}<WebmailButton address={mailAddr} ru={ru} /></div>
                   <input type="text" className="ui-input" value={mailAddr} onChange={(e) => { const sp = splitMailInput(e.target.value); if (sp) { setMailAddr(sp.address); setMailPass(sp.password); } else setMailAddr(e.target.value); }}
                     placeholder={ru ? "Логин (email аккаунта)" : "Account email"} aria-label={ru ? "Логин аккаунта" : "Account email"} autoComplete="off" spellCheck={false} readOnly={busy} />
                   {onSaveAccountPassword && (
@@ -657,7 +658,9 @@ export function AddAccountModal({
                 </div>
               )}
               {oauthPending && (useSavedMail ? savedMailAddress : mailAddr.trim()) && (
-                <div className="setting-hint">{useSavedMail ? savedMailAddress : mailAddr.trim()}</div>
+                <div className="setting-hint dhead-email"><span>{useSavedMail ? savedMailAddress : mailAddr.trim()}</span>
+                  <WebmailButton address={useSavedMail ? savedMailAddress : mailAddr} ru={ru} />
+                </div>
               )}
               {oauthPending && canFetchCode && (
                 <div className={"mail-code" + (loginCode ? " is-ready" : "")}>

@@ -1,3 +1,4 @@
+import { WebmailButton } from "../components/WebmailButton";
 import { useEffect, useRef, useState } from "react";
 import { Copy, Eye, EyeOff, Flame, Loader2, PencilLine, UserRound } from "lucide-react";
 import { invokeBackend, isTauriRuntime } from "../lib/platform";
@@ -105,6 +106,7 @@ export function useProviderUsage(ru:boolean,clients:ClientProfile[],openKeys:()=
   function subtitle(a:Row,fallback:string){
     const address=email(a);
     return <><UserRound size={13}/>{address?<><span>{hidden?"••••••••":address}</span>
+      <WebmailButton address={address} ru={ru}/>
       <button className="icon-btn icon-btn--xs" title={l("Скопировать","Copy")} onClick={()=>void navigator.clipboard.writeText(address).then(()=>msg(l("Почта скопирована","Email copied"))).catch(()=>msg(l("Ошибка копирования","Copy failed")))}><Copy size={13}/></button>
       <button className="icon-btn icon-btn--xs" title={l("Видимость","Visibility")} onClick={()=>hide(!hidden)}>{hidden?<Eye size={13}/>:<EyeOff size={13}/>}</button></>:saved(a)?<button className="btn btn--ghost btn--sm" onClick={()=>setup(a)}>{l("Добавить почту","Add email")}</button>:fallback}</>
   }

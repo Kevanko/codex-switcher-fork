@@ -168,7 +168,8 @@ fn imap_host(addr: &str) -> Result<String, String> {
         "gmail.com" | "googlemail.com" => "imap.gmail.com",
         "outlook.com" | "hotmail.com" | "live.com" => "outlook.office365.com",
         "yandex.ru" | "yandex.com" | "ya.ru" => "imap.yandex.ru",
-        "firstmail.ltd" | "microversemail.com" => "imap.firstmail.ltd",
+        "firstmail.ltd" | "microversemail.com" | "durovmail.com"
+        | "firstmailprime.com" | "firstmailmorty.com" | "otpzmail.com" => "imap.firstmail.ltd",
         "smakmail.com" | "dagonmail.com" => "imap.smakmail.com",
         "notletters.com" => "imap.notletters.com",
         _ => return Ok(format!("imap.{domain}")),
@@ -340,6 +341,8 @@ mod tests {
         for (address, host) in [
             ("user@company.example", "imap.company.example"),
             ("user@OUTLOOK.COM", "outlook.office365.com"),
+            ("user@DUROVMAIL.COM", "imap.firstmail.ltd"),
+            ("user@sub.durovmail.com", "imap.sub.durovmail.com"),
             ("user@microversemail.com", "imap.firstmail.ltd"),
         ] {
             assert_eq!(super::imap_host(address).unwrap(), host);

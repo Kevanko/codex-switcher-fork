@@ -1,3 +1,4 @@
+import { WebmailButton } from "./WebmailButton";
 import { AccountCard } from "./AccountLayout";
 import { warmWindow } from "../lib/usageModel";
 import { type AccountWithUsage, type MailCode } from "../types";
@@ -444,12 +445,13 @@ export function AccountDetailPanel({
                 </span>
               )}
         </>}
-        subtitle={account.email && <>
+        subtitle={(account.email || account.mail_address) && <>
                 <UserRound size={13} />
-                <span>{maskEmail(account.email)}</span>
-                <button type="button" className="icon-btn icon-btn--xs" title={t.account.copyEmail} onClick={onCopyEmail}>
+                <span>{maskEmail(account.email || account.mail_address!)}</span>
+                <WebmailButton address={account.mail_address || account.email} ru={ru} />
+                {account.email && <button type="button" className="icon-btn icon-btn--xs" title={t.account.copyEmail} onClick={onCopyEmail}>
                   {emailCopied ? <Check size={12} /> : <Copy size={12} />}
-                </button>
+                </button>}
                 <button type="button" className="icon-btn icon-btn--xs" title={masked ? locale_label("Показать", "Show", locale) : locale_label("Скрыть", "Hide", locale)} onClick={onToggleMask}>
                   {masked ? <Eye size={12} /> : <EyeOff size={12} />}
                 </button>
