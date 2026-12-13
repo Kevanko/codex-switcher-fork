@@ -20,7 +20,7 @@ const LOCAL_PERMISSION: &str = "permission-selection-by-host-id:local";
 const PROJECT_EXPANSION_PREFIX: &str = "sidebar-project-expanded-v1-codex:";
 const WARNING_DISMISSAL_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 
-pub(crate) fn owner_scope(id_token: &str, workspace_id: Option<&str>) -> Option<String> {
+pub(crate) fn owner_scope(id_token: &str, workspace_id: Option<&str>) -> Option<(String, String)> {
     let bytes = URL_SAFE_NO_PAD.decode(id_token.split('.').nth(1)?).ok()?;
     let claims: Value = serde_json::from_slice(&bytes).ok()?;
     let auth = claims.get("https://api.openai.com/auth")?;
@@ -31,7 +31,11 @@ pub(crate) fn owner_scope(id_token: &str, workspace_id: Option<&str>) -> Option<
     let workspace =
         workspace_id.or_else(|| auth.get("chatgpt_account_id").and_then(Value::as_str))?;
     let identity = serde_json::to_string(&[user, workspace]).ok()?;
-    Some(format!("{OWNER_SCOPE_PREFIX}{:x}", Sha256::digest(identity)))
+    let read_identity = serde_json::to_string(&["chatgpt", workspace, user]).ok()?;
+    Some((
+        format!("{OWNER_SCOPE_PREFIX}{:x}", Sha256::digest(identity)),
+        format!("{:x}", Sha256::digest(read_identity)),
+    ))
 }
 
 fn read_value(db: &Connection, scope: &str, key: &str) -> Result<Option<Value>> {
@@ -56,7 +60,12 @@ fn write_value(db: &Connection, scope: &str, key: &str, value: &Value) -> Result
     Ok(())
 }
 
-pub(crate) fn keep_local_preferences(path: &Path, source: &str, destination: &str) -> Result<()> {
+pub(crate) fn keep_local_preferences(
+    path: &Path,
+    source: &str,
+    destination: &str,
+    reads: (&str, &str),
+) -> Result<()> {
     if source == destination || !path.is_file() {
         return Ok(());
     }
@@ -70,8 +79,120 @@ pub(crate) fn keep_local_preferences(path: &Path, source: &str, destination: &st
         chrono::Utc::now().timestamp_millis(),
     )?;
     keep_project_expansion(&tx, source, destination)?;
+    keep_recent_chats(&tx, source, destination)?;
+    keep_unread(&tx, reads.0, reads.1)?;
     tx.commit()?;
     Ok(())
+}
+
+const BINDINGS: &str = "client-thread-bindings-v1";
+const ACTIVITY: &str = "thread-user-activity-times-v1";
+const DESCRIPTIONS: &str = "thread-descriptions-v1";
+const READ_STATE: &str = "electron-thread-read-state-v1";
+const CLIENT: &str = "client-new-thread:";
+const REVERSE: &str = "thread-client-id-v1:local%3A";
+
+fn keep_recent_chats(db: &Connection, source: &str, dest: &str) -> Result<()> {
+    for key in [BINDINGS, ACTIVITY, DESCRIPTIONS] {
+        let Some(Value::Object(entries)) = read_value(db, source, key)? else {
+            continue;
+        };
+        let mut target = match read_value(db, dest, key)? {
+            Some(Value::Object(v)) => v,
+            None => Map::new(),
+            _ => continue,
+        };
+        for (k, v) in entries {
+            match key {
+                BINDINGS => {
+                    let Some(id) = v.as_str().and_then(|id| local_id(id, "")) else {
+                        continue;
+                    };
+                    if local_id(&k, CLIENT).is_none() || target.get(&k).is_some_and(|old| old != &v)
+                    {
+                        continue;
+                    }
+                    let reverse = format!("{REVERSE}{id}");
+                    if read_value(db, source, &reverse)?
+                        .as_ref()
+                        .and_then(Value::as_str)
+                        != Some(k.as_str())
+                    {
+                        continue;
+                    }
+                    target.retain(|_, old| old != &v);
+                    write_value(db, dest, &reverse, &Value::String(k.clone()))?;
+                }
+                ACTIVITY => {
+                    let Ok([host, id]) = serde_json::from_str::<[String; 2]>(&k) else {
+                        continue;
+                    };
+                    if host != "local"
+                        || local_id(&id, "").is_none()
+                        || v.as_u64() <= target.get(&k).and_then(Value::as_u64)
+                    {
+                        continue;
+                    }
+                }
+                _ => {
+                    if local_id(&k, "").is_none()
+                        || !v.is_string()
+                        || target.contains_key(&k)
+                        || !read_value(db, source, &format!("{REVERSE}{k}"))?
+                            .as_ref()
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| local_id(s, CLIENT).is_some())
+                    {
+                        continue;
+                    }
+                }
+            }
+            target.insert(k, v);
+        }
+        if !target.is_empty() {
+            write_value(db, dest, key, &Value::Object(target))?;
+        }
+    }
+    Ok(())
+}
+
+// The desktop uses a separate identity hash for unread marks. Only mirror
+// local hosts. Cloud history and remote execution hosts stay account-scoped.
+fn keep_unread(db: &Connection, source: &str, dest: &str) -> Result<()> {
+    let Some(mut state) = read_value(db, "global", READ_STATE)? else {
+        return Ok(());
+    };
+    if state["version"] != 1 {
+        return Ok(());
+    }
+    let Some(identities) = state
+        .get_mut("unreadByIdentity")
+        .and_then(Value::as_object_mut)
+    else {
+        return Ok(());
+    };
+    let Some(Value::Object(hosts)) = identities.get(source).cloned() else {
+        return Ok(());
+    };
+    let Some(target) = identities
+        .entry(dest)
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+    else {
+        return Ok(());
+    };
+    for (host, ids) in hosts {
+        if host.starts_with("local:")
+            && ids.as_array().is_some_and(|values| {
+                values
+                    .iter()
+                    .all(|v| v.as_str().and_then(|s| local_id(s, "")).is_some())
+            })
+        {
+            target.insert(host, ids);
+        }
+    }
+    write_value(db, "global", READ_STATE, &state)
 }
 
 fn keep_project_expansion(db: &Connection, source: &str, destination: &str) -> Result<()> {
@@ -142,6 +263,8 @@ fn keep_local_choice(db: &Connection, source: &str, destination: &str, now: i64)
 pub(crate) struct LocalDesktopState {
     route: Option<Value>,
     drafts: Map<String, Value>,
+    #[serde(default)]
+    aliases: std::collections::BTreeMap<String, String>,
 }
 
 fn local_id<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
@@ -151,7 +274,43 @@ fn local_id<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
 
 // Do not treat unknown draft formats, attachments or user edits as empty.
 fn placeholder(value: &Value) -> bool {
-    value.is_null() || value.as_str() == Some("") || value.as_object().is_some_and(Map::is_empty)
+    if value.is_null() || value.as_str() == Some("") || value.as_object().is_some_and(Map::is_empty)
+    {
+        return true;
+    }
+    // Codex can initialize a blank ProseMirror document before replay.
+    // Unknown fields, mentions, attachments and pending checks are not blank.
+    let Some(entry) = value.as_object() else {
+        return false;
+    };
+    if entry
+        .keys()
+        .any(|k| !matches!(k.as_str(), "prompt" | "pullRequestChecks"))
+        || entry
+            .get("pullRequestChecks")
+            .is_some_and(|v| !v.as_array().is_some_and(Vec::is_empty))
+    {
+        return false;
+    }
+    let Some(prompt) = value["prompt"].as_object() else {
+        return false;
+    };
+    if prompt
+        .keys()
+        .any(|k| !matches!(k.as_str(), "document" | "plainTextMode"))
+    {
+        return false;
+    }
+    let document = &value["prompt"]["document"];
+    document["type"] == "doc"
+        && document["content"].as_array().is_some_and(|nodes| {
+            nodes.is_empty()
+                || (nodes.len() == 1
+                    && nodes[0]["type"] == "paragraph"
+                    && nodes[0]
+                        .get("content")
+                        .map_or(true, |v| v.as_array().is_some_and(Vec::is_empty)))
+        })
 }
 
 impl LocalDesktopState {
@@ -164,19 +323,55 @@ impl LocalDesktopState {
         // Older desktops stored a path. Newer versions also need the sidebar
         // location to reopen the same row, particularly for pinned chats.
         let route = read_value(&db, scope, ROUTE)?.filter(|value| {
-            value.as_str()
+            value
+                .as_str()
                 .or_else(|| value.get("route").and_then(Value::as_str))
                 .and_then(|path| local_id(path, "/local/"))
                 .is_some()
         });
         let mut drafts = read_drafts(&db)?;
-        drafts.retain(|key, value| local_id(key, "local:").is_some() && !placeholder(value));
-        Ok((route.is_some() || !drafts.is_empty()).then_some(Self { route, drafts }))
+        drafts.retain(|key, value| {
+            (local_id(key, "local:").is_some() || local_id(key, CLIENT).is_some())
+                && !placeholder(value)
+        });
+        let mut aliases = std::collections::BTreeMap::new();
+        // A composer can still be keyed by its provisional client ID after the
+        // server thread is created. Keep both keys for the destination renderer.
+        if let Some(Value::Object(bindings)) = read_value(&db, scope, BINDINGS)? {
+            for (client, id) in bindings {
+                let Some(id) = id.as_str().and_then(|s| local_id(s, "")) else {
+                    continue;
+                };
+                if local_id(&client, CLIENT).is_none() {
+                    continue;
+                }
+                if read_value(&db, scope, &format!("{REVERSE}{id}"))?
+                    .as_ref()
+                    .and_then(Value::as_str)
+                    != Some(client.as_str())
+                {
+                    continue;
+                }
+                let local = format!("local:{id}");
+                if let Some(draft) = drafts.get(&client).or_else(|| drafts.get(&local)).cloned() {
+                    aliases.insert(local.clone(), client.clone());
+                    aliases.insert(client.clone(), local.clone());
+                    drafts.entry(local).or_insert_with(|| draft.clone());
+                    drafts.entry(client).or_insert(draft);
+                }
+            }
+        }
+        Ok((route.is_some() || !drafts.is_empty()).then_some(Self {
+            route,
+            drafts,
+            aliases,
+        }))
     }
 
     pub(crate) fn with_after_close(mut self, later: Self) -> Self {
-        self.route = later.route.or(self.route);
+        self.route = self.route.or(later.route);
         self.drafts.extend(later.drafts);
+        self.aliases.extend(later.aliases);
         self
     }
 
@@ -184,7 +379,19 @@ impl LocalDesktopState {
         let dir = codex_home.join("notes").join("switcher-drafts");
         let mut count = 0;
         for (key, draft) in &self.drafts {
-            if let (Some(id), Some(text)) = (local_id(key, "local:"), draft_text(draft)) {
+            if key.starts_with(CLIENT)
+                && self
+                    .aliases
+                    .get(key)
+                    .and_then(|other| self.drafts.get(other))
+                    == Some(draft)
+            {
+                continue;
+            }
+            if let (Some(id), Some(text)) = (
+                local_id(key, "local:").or_else(|| local_id(key, CLIENT)),
+                draft_text(draft),
+            ) {
                 std::fs::create_dir_all(&dir)?;
                 save_draft_copy(&dir, id, &text)?;
                 count += 1;
@@ -203,26 +410,39 @@ impl LocalDesktopState {
     pub(crate) fn stage_replay(&self, db: &Path, destination: &str) -> Result<()> {
         let path = db.with_extension("switcher-pending");
         let mut envelope = crate::types::AccountsStore::default();
-        envelope.extra.insert("draft_replay".into(), serde_json::to_value((destination, self))?);
+        envelope.extra.insert(
+            "draft_replay".into(),
+            serde_json::to_value((destination, self))?,
+        );
         super::storage::replace_private_file(&path, &super::credential_storage::encode(&envelope)?)
     }
 
     #[cfg(windows)]
     pub(crate) fn recover_replay(db: &Path) -> Result<bool> {
         let path = db.with_extension("switcher-pending");
-        if !path.is_file() || path.metadata()?.modified()?.elapsed().unwrap_or_default() > Duration::from_secs(86400) {
+        if !path.is_file()
+            || path.metadata()?.modified()?.elapsed().unwrap_or_default()
+                > Duration::from_secs(86400)
+        {
             return Ok(false);
         }
         let bytes = std::fs::read(&path)?;
         anyhow::ensure!(super::credential_storage::is_protected(&bytes));
         let mut envelope = super::credential_storage::decode(&bytes)?;
         let (owner, state): (String, Self) = serde_json::from_value(
-            envelope.extra.remove("draft_replay").ok_or_else(||anyhow::anyhow!("Missing draft state"))?
+            envelope
+                .extra
+                .remove("draft_replay")
+                .ok_or_else(|| anyhow::anyhow!("Missing draft state"))?,
         )?;
-        if !Self::owner_confirmed(db, &owner)? {return Ok(false)}
+        if !Self::owner_confirmed(db, &owner)? {
+            return Ok(false);
+        }
         let inserted = state.replay_draft(db, &owner)?;
-        if inserted || !state.needs_draft_replay(db,&owner)? {
-            if Self::owner_confirmed(db,&owner)? {std::fs::remove_file(path)?;}
+        if inserted || !state.needs_draft_replay(db, &owner)? {
+            if Self::owner_confirmed(db, &owner)? {
+                std::fs::remove_file(path)?;
+            }
         }
         Ok(inserted)
     }
@@ -257,7 +477,10 @@ impl LocalDesktopState {
             return Ok(false);
         }
         let current = read_drafts(db)?;
-        Ok(self.drafts.keys().any(|key| current.get(key).map_or(true, placeholder)))
+        Ok(self
+            .drafts
+            .keys()
+            .any(|key| current.get(key).map_or(true, placeholder)))
     }
 
     pub(crate) fn replay_draft(&self, path: &Path, destination: &str) -> Result<bool> {
@@ -270,7 +493,10 @@ impl LocalDesktopState {
         // A first launch can clear the route along with the drafts. Keep any
         // navigation the user made while the new owner was being confirmed.
         if let Some(route) = &self.route {
-            if read_value(&tx, destination, ROUTE)?.as_ref().map_or(true, placeholder) {
+            if read_value(&tx, destination, ROUTE)?
+                .as_ref()
+                .map_or(true, placeholder)
+            {
                 write_value(&tx, destination, ROUTE, route)?;
             }
         }
@@ -279,7 +505,12 @@ impl LocalDesktopState {
         Ok(inserted)
     }
 
-    pub(crate) fn restore(&self, path: &Path, destination: &str, include_draft: bool) -> Result<()> {
+    pub(crate) fn restore(
+        &self,
+        path: &Path,
+        destination: &str,
+        include_draft: bool,
+    ) -> Result<()> {
         let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         db.busy_timeout(Duration::from_secs(2))?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -302,11 +533,17 @@ impl LocalDesktopState {
             return Ok(false);
         }
         let mut drafts = read_drafts(db)?;
+        let existing = drafts.clone();
         let mut changed = false;
         for (key, draft) in &self.drafts {
             if drafts.get(key).map_or(true, placeholder) {
                 changed = true;
-                drafts.insert(key.clone(), draft.clone());
+                let current = self
+                    .aliases
+                    .get(key)
+                    .and_then(|other| existing.get(other))
+                    .filter(|v| !placeholder(v));
+                drafts.insert(key.clone(), current.unwrap_or(draft).clone());
             }
         }
         if !changed {
@@ -345,7 +582,10 @@ fn owner_matches(db: &Connection, scope: &str) -> Result<bool> {
     let Some(owner) = scope.strip_prefix(OWNER_SCOPE_PREFIX) else {
         return Ok(false);
     };
-    Ok(read_value(db, "global", CONTENT_OWNER)?.as_ref().and_then(Value::as_str) == Some(owner))
+    Ok(read_value(db, "global", CONTENT_OWNER)?
+        .as_ref()
+        .and_then(Value::as_str)
+        == Some(owner))
 }
 
 fn draft_text(entry: &Value) -> Option<String> {
@@ -476,7 +716,10 @@ mod tests {
         assert_eq!(first.save_draft_copies(temp.path())?, 1);
         assert_eq!(first.save_draft_copies(temp.path())?, 1);
         let mut copies = std::fs::read_dir(temp.path().join("notes/switcher-drafts"))?;
-        assert_eq!(std::fs::read_to_string(copies.next().unwrap()?.path())?, "draft");
+        assert_eq!(
+            std::fs::read_to_string(copies.next().unwrap()?.path())?,
+            "draft"
+        );
         assert!(copies.next().is_none());
         write_value(&db, "atom", DRAFTS, &json!({"other": {"prompt": "keep"}}))?;
         first.restore(&path, "new", true)?;
@@ -500,6 +743,82 @@ mod tests {
     }
 
     // Reproduce Codex clearing draft atoms on the first launch under a different owner.
+    // Exercise the current renderer's paired draft IDs and separate unread identity.
+    #[test]
+    fn switch_keeps_local_composer_route_and_recent_marks() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("settings.sqlite");
+        let db = Connection::open(&path)?;
+        db.execute_batch(
+            "CREATE TABLE settings(scope TEXT,key TEXT,value TEXT,PRIMARY KEY(scope,key))",
+        )?;
+        let id = "01900000-0000-7000-8000-000000000001";
+        let client = "client-new-thread:01900000-0000-7000-8000-000000000002";
+        let reverse = format!("{REVERSE}{id}");
+        let local = format!("local:{id}");
+        let dest = format!("{OWNER_SCOPE_PREFIX}new");
+        let route =
+            json!({"route":format!("/local/{id}"),"row":{"sidebarThreadLocationId":"chats"}});
+        let draft = json!({"prompt":"unsent"});
+        write_value(&db, "old", ROUTE, &route)?;
+        write_value(&db, "old", BINDINGS, &json!({(client):id}))?;
+        write_value(&db, "old", &reverse, &json!(client))?;
+        let activity = serde_json::to_string(&["local", id])?;
+        write_value(&db, "old", ACTIVITY, &json!({(&activity):100}))?;
+        write_value(
+            &db,
+            "old",
+            DESCRIPTIONS,
+            &json!({(id):"title","01900000-0000-7000-8000-000000000099":"other"}),
+        )?;
+        write_value(
+            &db,
+            "global",
+            READ_STATE,
+            &json!({"version":1,"unreadByIdentity":{
+                "from":{"local:host":[id],"remote:other":[id]},"to":{"remote:other":[]}
+            }}),
+        )?;
+        write_value(&db, "atom", DRAFTS, &json!({(client):draft}))?;
+        let before = LocalDesktopState::capture(&path, "old")?.unwrap();
+        write_value(
+            &db,
+            "old",
+            ROUTE,
+            &json!("/local/01900000-0000-7000-8000-000000000003"),
+        )?;
+        let chat = before.with_after_close(LocalDesktopState::capture(&path, "old")?.unwrap());
+        chat.restore(&path, &dest, false)?;
+        keep_local_preferences(&path, "old", &dest, ("from", "to"))?;
+        assert_eq!(read_value(&db, &dest, ROUTE)?, Some(route));
+        assert_eq!(read_value(&db, &dest, &reverse)?, Some(json!(client)));
+        assert_eq!(read_value(&db, &dest, ACTIVITY)?.unwrap()[&activity], 100);
+        assert_eq!(read_value(&db, &dest, DESCRIPTIONS)?.unwrap()[id], "title");
+        assert_eq!(
+            read_value(&db, &dest, DESCRIPTIONS)?
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .len(),
+            1
+        );
+        let marks = read_value(&db, "global", READ_STATE)?.unwrap();
+        assert_eq!(
+            marks["unreadByIdentity"]["to"],
+            json!({"local:host":[id],"remote:other":[]})
+        );
+        write_value(&db, "global", CONTENT_OWNER, &json!("new"))?;
+        let blank = json!({"prompt":{"document":{"type":"doc","content":[{"type":"paragraph"}]}},"pullRequestChecks":[]});
+        write_value(&db, "atom", DRAFTS, &json!({(&local):blank}))?;
+        assert!(chat.replay_draft(&path, &dest)?);
+        assert_eq!(read_drafts(&db)?[&local], draft);
+        assert_eq!(read_drafts(&db)?[client], draft);
+        write_value(&db, "atom", DRAFTS, &json!({(&local):{"prompt":"fresh"}}))?;
+        assert!(chat.replay_draft(&path, &dest)?);
+        assert_eq!(read_drafts(&db)?[client]["prompt"], "fresh");
+        Ok(())
+    }
+
     #[test]
     fn replays_open_and_closed_chat_drafts_without_overwriting_new_input() -> Result<()> {
         let temp = tempfile::tempdir()?;
@@ -523,19 +842,35 @@ mod tests {
         let draft = json!({"prompt": "Тест\nВторая строка"});
         write_value(&db, "old", ROUTE, &route)?;
         write_value(&db, "global", CONTENT_OWNER, &json!("old"))?;
-        write_value(&db, "atom", DRAFTS, &json!({(&key): draft, (closed): {"prompt": "closed"}, (remote): {"prompt": "remote"}}))?;
+        write_value(
+            &db,
+            "atom",
+            DRAFTS,
+            &json!({(&key): draft, (closed): {"prompt": "closed"}, (remote): {"prompt": "remote"}}),
+        )?;
         let chat = LocalDesktopState::capture(&path, "old")?.unwrap();
         assert_eq!(chat.route, Some(route.clone()));
-        for invalid in [json!({"route": "/cloud/thread"}), json!({"route": "/local/bad"}),
-            json!({"row": {"sidebarThreadLocationId": "chats"}})] {
+        for invalid in [
+            json!({"route": "/cloud/thread"}),
+            json!({"route": "/local/bad"}),
+            json!({"row": {"sidebarThreadLocationId": "chats"}}),
+        ] {
             write_value(&db, "invalid", ROUTE, &invalid)?;
-            assert!(LocalDesktopState::capture(&path, "invalid")?.unwrap().route.is_none());
+            assert!(LocalDesktopState::capture(&path, "invalid")?
+                .unwrap()
+                .route
+                .is_none());
         }
         assert_eq!(chat.drafts.len(), 2);
         let without_open_chat = LocalDesktopState::capture(&path, "no-route")?.unwrap();
         assert!(without_open_chat.route.is_none());
         assert_eq!(without_open_chat.drafts.len(), 2);
-        write_value(&db, "atom", DRAFTS, &json!({(closed): {"prompt": "last edit before close"}}))?;
+        write_value(
+            &db,
+            "atom",
+            DRAFTS,
+            &json!({(closed): {"prompt": "last edit before close"}}),
+        )?;
         let after_close = LocalDesktopState::capture(&path, "old")?.unwrap();
         let chat = chat.with_after_close(after_close);
         #[cfg(windows)]
@@ -562,7 +897,9 @@ mod tests {
         assert!(chat.replay_draft(&path, &destination)?);
         assert_eq!(
             read_value(&db, "atom", DRAFTS)?,
-            Some(json!({(&key): newer, "other": {"prompt": "keep"}, (closed): {"prompt": "last edit before close"}}))
+            Some(
+                json!({(&key): newer, "other": {"prompt": "keep"}, (closed): {"prompt": "last edit before close"}})
+            )
         );
         assert_eq!(read_value(&db, &destination, ROUTE)?, Some(current_route));
         assert!(!chat.replay_draft(&path, &destination)?);

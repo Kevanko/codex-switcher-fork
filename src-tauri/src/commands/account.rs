@@ -405,7 +405,7 @@ fn switch_codex_account_on_disk(account_id: String) -> Result<(), String> {
     let codex_home = crate::auth::get_codex_home().map_err(|e| e.to_string())?;
     let desktop_db = codex_home.join(".codex-global-state.sqlite");
     let capture_chat = || {
-        let scope = outgoing_scope.as_deref()?;
+        let (scope, _) = outgoing_scope.as_ref()?;
         match LocalDesktopState::capture(&desktop_db, scope) {
             Ok(chat) => chat,
             Err(error) => {
@@ -462,7 +462,7 @@ fn switch_codex_account_on_disk(account_id: String) -> Result<(), String> {
             .ok_or_else(|| anyhow::anyhow!("Account not found: {account_id}"))?;
         switch_to_account(account)?;
         if let AuthData::ChatGPT { id_token, account_id: workspace, .. } = &account.auth_data {
-            if let Some(destination) = owner_scope(id_token, workspace.as_deref()) {
+            if let Some((destination, read_dest)) = owner_scope(id_token, workspace.as_deref()) {
                 if let Some(chat) = &chat {
                     let defer = cfg!(windows) && chat.has_draft()
                         && !LocalDesktopState::owner_confirmed(&desktop_db, &destination).unwrap_or(false);
@@ -472,8 +472,8 @@ fn switch_codex_account_on_disk(account_id: String) -> Result<(), String> {
                         Err(error) => crate::applog::log("WARN", &format!("Could not restore the last local Codex chat: {error:#}")),
                     }
                 }
-                if let Some(source) = outgoing_scope.as_deref() {
-                    if let Err(error) = keep_local_preferences(&desktop_db, source, &destination) {
+                if let Some((source, read_source)) = outgoing_scope.as_ref() {
+                    if let Err(error) = keep_local_preferences(&desktop_db, source, &destination, (read_source, &read_dest)) {
                         crate::applog::log("WARN", &format!("Could not preserve local Codex preferences: {error:#}"));
                     }
                 }
