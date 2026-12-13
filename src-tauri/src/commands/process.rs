@@ -278,7 +278,7 @@ pub fn terminate_codex_processes(pids: &[u32]) -> anyhow::Result<()> {
 #[cfg(windows)]
 fn stop_windows_codex(pids: &[u32]) -> anyhow::Result<()> {
     let ids = pids.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
-    let script = format!("$rootIds = @({ids})\n{WINDOWS_STOP_CODEX}");
+    let script = format!("$switcherId = {}\n$rootIds = @({ids})\n{WINDOWS_STOP_CODEX}", std::process::id());
     let output = Command::new("powershell.exe")
         .creation_flags(CREATE_NO_WINDOW)
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
@@ -301,6 +301,7 @@ foreach ($id in $rootIds) { [void]$ids.Add($id) }
 do {
     $count = $ids.Count
     foreach ($entry in $tree) {
+        if ($entry.ProcessId -eq $switcherId -or $entry.Name -ieq "codex-switcher.exe") { continue }
         if ($ids.Contains([int]$entry.ParentProcessId)) { [void]$ids.Add([int]$entry.ProcessId) }
     }
 } while ($ids.Count -ne $count)
@@ -338,6 +339,20 @@ if (!(Wait-ForExit 5000)) {
 }
 "#;
 
+#[cfg(windows)]
+pub(crate) fn resume_interrupted_replay() -> anyhow::Result<()> {
+    let path=crate::auth::get_codex_home()?.join(".codex-global-state.sqlite");
+    if !path.with_extension("switcher-pending").is_file() {return Ok(())}
+    let Ok(_lock)=super::account::SWITCH_LOCK.try_lock() else {return Ok(())};
+    if query_windows_codex_processes()?.iter().any(|p|is_windows_codex_desktop_process(p)) {
+        return Ok(());
+    }
+    if crate::auth::desktop_state::LocalDesktopState::recover_replay(&path)? {
+        crate::applog::log("INFO","Recovered interrupted local draft restore on startup");
+    }
+    Ok(())
+}
+
 /// Codex clears shared draft atoms when it confirms a different account.
 /// Wait for that transition to commit, then restore the draft on a same-owner launch.
 #[cfg(windows)]
@@ -368,6 +383,7 @@ pub(crate) fn restore_windows_codex_draft(
         if !chat.needs_draft_replay(db, destination)? {
             return Ok(false);
         }
+        chat.stage_replay(db, destination)?;
         crate::applog::log("INFO", "Codex confirmed the new account; restarting to load the saved draft");
         stop_windows_codex(&[*desktop_pid])?;
         Ok(true)
@@ -381,7 +397,7 @@ pub(crate) fn restore_windows_codex_draft(
                 }) {
                     return Ok(false);
                 }
-                chat.replay_draft(db, destination)
+                crate::auth::desktop_state::LocalDesktopState::recover_replay(db)
             })();
             match replayed {
                 Ok(true) => crate::applog::log("INFO", "Wrote local drafts to Codex storage before relaunch"),
@@ -509,6 +525,16 @@ fn find_windows_codex_processes() -> anyhow::Result<(Vec<u32>, usize)> {
     active_pids.dedup();
 
     Ok((active_pids, ignored_count))
+}
+
+#[cfg(windows)]
+pub(super) fn running_codex_cli() -> Option<std::path::PathBuf> {
+    let root = dirs::data_local_dir()?.join("OpenAI/Codex/bin").canonicalize().ok()?;
+    query_windows_codex_processes().ok()?.into_iter().find_map(|process| {
+        let path = std::path::PathBuf::from(process.executable_path).canonicalize().ok()?;
+        (path.starts_with(&root) && path.file_name()?.to_str()?.eq_ignore_ascii_case("codex.exe"))
+            .then_some(path)
+    })
 }
 
 #[cfg(windows)]

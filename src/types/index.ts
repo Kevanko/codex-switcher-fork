@@ -61,6 +61,7 @@ export interface OAuthLoginInfo {
 
 export interface AccountWithUsage extends AccountInfo {
   usage?: UsageInfo;
+  confirmedWindowReset?: number;
   usageLoading?: boolean;
   /** Last refresh attempt failed transiently (rate limit); shown as a yellow hint. */
   usageWarning?: boolean;
@@ -119,6 +120,7 @@ export interface ZcodeBalance {
 }
 
 export interface ZcodePlanInfo {
+  email?: string | null;
   plans: ZcodePlanEntry[];
   balances: ZcodeBalance[];
   /** ISO timestamp of when these figures were read. */
@@ -130,6 +132,7 @@ export type ZcodeEntitlement = "coding" | "start" | "none";
 
 /** A local, same-device Z.ai / ZCode sign-in snapshot. */
 export interface ZcodeAccountInfo {
+  activated_at?: string | null;
   id: string;
   name: string;
   is_active: boolean;

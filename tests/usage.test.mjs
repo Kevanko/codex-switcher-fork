@@ -8,7 +8,7 @@ const vite = await createServer({
   optimizeDeps: { noDiscovery: true },
 });
 after(() => vite.close());
-const { getVisibleLimitWindows: windows, getEffectiveRemainingPercent: left, nextQuotaRefreshAt: due } =
+const { getVisibleLimitWindows: windows, getEffectiveRemainingPercent: left, nextQuotaRefreshAt: due, confirmedDeadline } =
   await vite.ssrLoadModule("/src/lib/usageModel.ts");
 
 const now = Math.floor(Date.now() / 1000);
@@ -45,4 +45,40 @@ test("one request per reset, respecting cooldowns and parked or invalid sessions
     assert.equal(due({ ...account, ...flags }, 0, 0), Infinity);
   }
   assert.deepEqual(windows({ ...account, last_sign_in_issue: "stale" }), []);
+});
+
+test("idle 100% stays at 5h while a confirmed countdown still refreshes at zero", () => {
+  const full = { ...account, cached_usage_updated_at: new Date(now * 1000).toISOString(),
+    usage: { ...account.usage, primary_used_percent: 0, primary_resets_at: now + 18002 } };
+  assert.equal(windows(full)[0].idle, true);
+  assert.equal(windows(full)[0].resetsAt, null);
+  assert.equal(due(full, 0, 0), (now + 86402) * 1000);
+  const later = (now + 6) * 1000;
+  const at = confirmedDeadline(full, full.usage, later);
+  assert.equal(at, now + 18002);
+  const fixed = { ...full, confirmedWindowReset: at };
+  assert.equal(windows(fixed)[0].idle, false);
+  assert.equal(due(fixed, 0, 0), (at + 2) * 1000);
+  for (const change of [{ primary_resets_at: at + 6 }, { from_cache: true }, { rate_limited: true }]) {
+    assert.equal(confirmedDeadline(full, { ...full.usage, ...change }, later), undefined);
+  }
+  const started = { ...full, usage: { ...full.usage, primary_resets_at: now + 14000 } };
+  assert.equal(windows(started)[0].idle, false);
+  assert.equal(due(started, 0, 0), (now + 14002) * 1000);
+});
+
+test("free weekly and monthly windows only warm when idle and refresh after confirmation", () => {
+  for (const minutes of [10080, 43200]) {
+    const at = now + minutes * 60 + 2;
+    const full = { ...account, plan_type: "free", cached_usage_updated_at: new Date(now*1000).toISOString(),
+      usage: { primary_window_minutes: minutes, primary_used_percent: 0, primary_resets_at: at } };
+    assert.equal(windows(full)[0].idle, true);
+    assert.equal(due(full, 0, 0), Infinity);
+    const fixed = { ...full, confirmedWindowReset: confirmedDeadline(full, full.usage, (now+6)*1000) };
+    assert.equal(windows(fixed)[0].resetsAt, at);
+    assert.equal(due(fixed, 0, 0), (at+2)*1000);
+    for (const change of [{primary_used_percent:0.1},{primary_resets_at:at-300},{rate_limited:true}]) {
+      assert.ok(!windows({...full,usage:{...full.usage,...change}})[0].idle);
+    }
+  }
 });

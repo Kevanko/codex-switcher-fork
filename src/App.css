@@ -270,7 +270,6 @@ body:has(.app[data-desktop]) { background: transparent; }
 }
 .col-detail { min-height: 0; overflow-y: auto; display: flex; flex-direction: column; }
 
-.cli-list-actions { justify-content: flex-end; }
 .cli-token-name { margin: 0; overflow-wrap: anywhere; }
 .cli-token-facts { margin: 0; padding: 0 20px; }
 .cli-token-facts dd { margin: 0; }
@@ -413,12 +412,9 @@ body:has(.app[data-desktop]) { background: transparent; }
 }
 
 .acc-main { container: account-name / inline-size; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
-.acc-active-tag > svg { display: none; }
-@container account-name (max-width: 215px) {
-  .acc-active-tag { padding: 2px; }
-  .acc-active-tag > svg { display: block; }
-  .acc-active-tag > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-}
+.acc-active-tag { padding: 2px; }
+.acc-active-tag > svg { display: block; }
+.acc-active-tag > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 .acc-top { display: flex; align-items: center; gap: 4px; }
 @container account-name (max-width: 175px) {
   .acc-top .acc-totp svg { display: none; }
@@ -533,7 +529,7 @@ body:has(.app[data-desktop]) { background: transparent; }
   display: flex; align-items: center; gap: 7px; margin-top: 8px;
   font-family: var(--mono); font-size: calc(12px * var(--fz, 1)); color: var(--text-2);
 }
-.dhead-email { min-width: 0; }
+.dhead-email { min-width: 0; min-height: 24px; }
 .dhead-email > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dhead-email > svg, .dhead-email > button { flex-shrink: 0; }
 .dhead-tags { display: flex; align-items: center; gap: 6px; margin-top: 10px; flex-wrap: wrap; }
@@ -744,10 +740,10 @@ body:has(.app[data-desktop]) { background: transparent; }
   background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-lg);
   box-shadow: 0 30px 80px -20px rgba(0,0,0,.6);
   display: flex; flex-direction: column;
-  animation: pop .18s cubic-bezier(.2,.7,.2,1); overflow: hidden;
+  overflow: hidden;
   max-height: 90vh;
 }
-@keyframes pop { from { transform: scale(.97); opacity: 0; } }
+
 .config-header {
   padding: 16px 18px; border-bottom: 1px solid var(--border);
   display: flex; align-items: flex-start; justify-content: space-between; gap: 12px;
@@ -773,7 +769,12 @@ dialog.add-account-panel::backdrop {
   background: color-mix(in oklab, var(--bg) 52%, transparent);
   backdrop-filter: blur(2px); overscroll-behavior: contain;
 }
-.add-account-panel .config-body { overscroll-behavior: contain; }
+dialog.config-panel.add-account-panel { height: min(500px, 90vh); }
+dialog.config-panel.add-account-panel[open]::backdrop { animation: none; }
+.add-account-panel .config-header { flex: none; }
+.add-account-panel .config-body { flex: 1; min-height: 0; overscroll-behavior: contain; scrollbar-gutter: stable; }
+.add-account-panel .native-choice { justify-content: flex-start; min-height: 36px; overflow-wrap: anywhere; }
+.account-draft-text strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .add-account-actions {
   display: grid; gap: 8px; flex: none; padding: 10px 18px;
   border-top: 1px solid var(--border);
@@ -1164,3 +1165,85 @@ dialog.config-panel::backdrop { background: color-mix(in oklab, var(--bg) 60%, t
   font: calc(11.5px * var(--fz, 1))/1.7 var(--mono); overflow-wrap: anywhere;
 }
 .zcode-list-copy.is-error { padding-block: 12px; color: var(--bad); user-select: text; }
+
+.quota-warm[aria-pressed="true"] { color: var(--text); background: var(--accent-soft); border-color: var(--accent); }
+.quota-warm[aria-pressed="true"] svg { color: var(--accent); }
+.quota-confirm { line-height: 1.5; font-size: calc(13px * var(--fz, 1)); overflow-wrap: anywhere; }
+.quota-confirm p { color: var(--text-2); margin: 0; }
+.quota-confirm [role="status"] { color: var(--warn); }
+
+.warm-mark { display: inline-flex; vertical-align: middle; margin-right: 3px; color: var(--warn); }
+.warm-mark.running { color: #ff923d; }
+[data-theme="light"] .warm-mark.running { color: #b94a06; }
+.acc-win-l { position: relative; }
+.acc-win-l .warm-mark { position: absolute; right: 100%; top: 50%; transform: translateY(-50%); }
+.limit-label .warm-mark { margin: 0 0 2px 6px; }
+
+/* Shared profile tools and the sign-in editor */
+.list-tools { display:flex; align-items:center; gap:6px; min-width:0; }
+.list-tools .search { flex:1; min-width:0; height:32px; }
+.list-head input { min-width:0; }
+.list-tools .icon-btn { width:auto; min-width:30px; height:31px; border:1px solid var(--border); border-radius:var(--r-sm); }
+.list-tools .bulk-warm:not(:disabled):hover { color:var(--warn); }
+.list-head .chip--add { height:32px; border:1px solid var(--accent-line); color:var(--accent); background:var(--accent-soft); border-radius:var(--r-sm); text-transform:none; letter-spacing:0; font-size:12px; }
+.list-head .chip--add:hover { border-color:var(--accent); }
+.status-tabs { padding:3px; border-radius:var(--r-sm); background:var(--surface); gap:2px; }
+.status-tabs .chip { border-radius:4px; justify-content:center; text-transform:none; letter-spacing:0; font-size:11.5px; padding:5px 6px; border-color:transparent; }
+.status-tabs .chip { flex:1; }
+.status-tabs .chip.is-active { border-color:var(--accent-line); }
+.signin-heading { flex-wrap:wrap; align-items:center; row-gap:8px; padding-top:12px; }
+.signin-heading .mail-val { flex-wrap:wrap; gap:6px; }
+.signin-heading .btn { flex-shrink:0; }
+.mail-edit,.profile-form { display:flex; flex-direction:column; gap:12px; }
+.mail-edit { padding:12px 0; border-bottom:1px solid var(--border); }
+.mail-edit .setting-hint { overflow-wrap:anywhere; }
+.signin-field { position:relative; }
+.signin-field label,.profile-form label { display:grid; gap:6px; color:var(--text-2); font-size:12px; }
+.signin-field input,.profile-form .ui-input { width:100%; min-width:0; height:34px; color:var(--text); background:var(--bg-2); }
+.signin-field input { padding-right:68px; }
+.signin-remove { position:absolute; bottom:4px; right:5px; display:flex; align-items:center; height:26px; background:none; border:none; color:var(--text-3); font-size:11px; cursor:pointer; }
+.signin-remove:hover,.signin-remove[aria-pressed=true] { color:var(--bad); }
+.mail-edit .btn { align-self:flex-end; padding:8px 14px; }
+.client-card { padding:22px; display:flex; flex-direction:column; gap:12px; overflow-wrap:anywhere; }
+.client-card code { color:var(--text-2); user-select:text; }
+.client-card h3 { font:12px var(--mono); color:var(--text-2); margin:10px 0 0; }
+.service-grid { display:flex; flex-wrap:wrap; gap:7px; }
+.acc-row.client-row { display:flex; gap:10px; color:var(--text); }
+.client-row span { flex:1; min-width:0; text-align:left; overflow-wrap:anywhere; }
+.client-row small { display:block; margin-top:4px; color:var(--text-3); }
+.client-row.is-selected { border-color:var(--accent); background:var(--accent-soft); }
+@media(max-width:900px) { .list-tools .search { padding:0 6px; gap:4px; } .list-tools kbd { display:none; } .list-head .list-tools { flex-wrap:wrap; } .list-head .list-tools .search { flex-basis:100%; } }
+
+.acc-wins:has(.warm-mark) { padding-left:13px; }
+.list-tools .bulk-warm { display:inline-flex; align-items:center; justify-content:center; gap:3px; flex-shrink:0; }
+.signin-heading .mail-val { flex-basis:100%; overflow:visible; }
+.signin-heading .btn { flex:1; white-space:nowrap; padding-inline:6px; }
+.client-card { margin:20px; }
+.client-card h2,.client-card p { margin:0; }
+@media (min-width:815px) and (max-width:900px) { .list-head .list-tools .search { flex-basis:0; } }
+
+
+/* A discovered sign-in remains distinguishable from a saved one, even when selected. */
+.acc-row.is-unsaved, .dcard.is-unsaved {
+  border-style: dashed;
+  border-color: color-mix(in oklab, var(--text-2) 55%, var(--border));
+}
+.acc-row.is-unsaved:not(.is-selected) { background: transparent; }
+.acc-row.is-unsaved:hover { border-color: var(--profile); background: var(--surface); }
+.acc-row.is-unsaved.is-selected[aria-pressed="true"] {
+  border: 1px dashed var(--profile-edge);
+  box-shadow: none;
+  background: color-mix(in oklab, var(--profile) 12%, var(--surface));
+}
+.dcard.is-unsaved { border-color: var(--profile-edge); }
+.unsaved-label, .acc-balance { display:inline-flex; align-items:center; gap:4px; font: 11px var(--mono); color:var(--text-2); }
+.unsaved-label svg { color:var(--profile); }
+.native-name { min-width:0; overflow-wrap:anywhere; }
+.tag--plan-native { color:var(--tier-plus); border-color:color-mix(in oklab,var(--tier-plus) 40%,transparent); background:color-mix(in oklab,var(--tier-plus) 9%,transparent); }
+@media (max-width:900px) { .dcard.is-unsaved .dhead { flex-wrap:wrap; } }
+
+.key-picker { display:grid; gap:12px; }
+.key-picker h3 { margin:0; color:var(--text-2); font:12px var(--mono); }
+.key-picker .service-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); }
+.key-picker .btn { justify-content:flex-start; }
+.key-url { user-select:text; overflow-wrap:anywhere; color:var(--text-2); }

@@ -8,7 +8,7 @@ use crate::types::{ZcodeAccount, ZcodeAccountInfo, ZcodeBalance, ZcodePlanEntry,
 
 fn zcode_dir() -> Result<PathBuf> { Ok(dirs::home_dir().context("Could not find home directory")?.join(".zcode").join("v2")) }
 fn files() -> Result<(PathBuf, PathBuf)> { let dir = zcode_dir()?; Ok((dir.join("credentials.json"), dir.join("config.json"))) }
-fn info(a: &ZcodeAccount, active: Option<&str>) -> ZcodeAccountInfo { ZcodeAccountInfo { id:a.id.clone(), name:a.name.clone(), is_active: active == Some(a.id.as_str()), created_at:a.created_at, plan:a.plan.clone(), entitlement: entitlement(&a.config_json).into() } }
+fn info(a: &ZcodeAccount, active: Option<&str>) -> ZcodeAccountInfo { ZcodeAccountInfo { activated_at:a.activated_at, id:a.id.clone(), name:a.name.clone(), is_active: active == Some(a.id.as_str()), created_at:a.created_at, plan:a.plan.clone(), entitlement: entitlement(&a.config_json).into() } }
 
 /// Which Z.ai plan a snapshot holds, read from its own `config.json`.
 ///
@@ -34,6 +34,39 @@ fn entitlement(config_json: &str) -> &'static str {
     if enabled("zai-coding-plan") { "coding" } else if enabled("zai-start-plan") { "start" } else { "none" }
 }
 
+// Config and encrypted values can rotate independently. Never match on plan or
+// a single shared key left behind by a previously signed-in account.
+fn account_keys(raw: &str) -> Option<Vec<String>> {
+    let v: serde_json::Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
+    let mut keys: Vec<_> = v.as_object()?.keys()
+        .filter(|s| s.starts_with("account-provider:") && s.contains(":account:"))
+        .cloned().collect();
+    keys.sort();
+    (!keys.is_empty()).then_some(keys)
+}
+
+fn matching_login(accounts: &[ZcodeAccount], credentials: &str) -> Option<String> {
+    if let Some(exact) = accounts.iter().find(|a| a.credentials_json == credentials) {
+        return Some(exact.id.clone());
+    }
+    let keys=account_keys(credentials)?;
+    // Multiple cached identities cannot establish which account is live.
+    if keys.len()!=1 {return None;}
+    let mut matches=accounts.iter().filter(|a|account_keys(&a.credentials_json).as_ref()==Some(&keys));
+    let first=matches.next()?;
+    matches.next().is_none().then(||first.id.clone())
+}
+
+fn valid_login(credentials:&str) -> bool {
+    serde_json::from_str::<serde_json::Value>(credentials.trim_start_matches('\u{feff}'))
+        .ok().and_then(|v|v.as_object().map(|m|m.keys().any(|k|k.starts_with("account-provider:") || k=="oauth:session_revision" || k.starts_with("project-key-location:")))).unwrap_or(false)
+}
+
+#[tauri::command]
+pub async fn has_zcode_login()->bool {
+    read_live_snapshot().is_ok_and(|(c,_)|valid_login(&c))
+}
+
 #[tauri::command]
 pub async fn list_zcode_accounts() -> Result<Vec<ZcodeAccountInfo>, String> {
     super::run_blocking(list_zcode_accounts_from_disk).await
@@ -43,18 +76,14 @@ fn list_zcode_accounts_from_disk() -> Result<Vec<ZcodeAccountInfo>, String> {
     with_store(|store| {
         recover_switch(store.active_zcode_account_id.as_deref())?;
         let mut changed = false;
-        // Live credentials drift as ZCode rotates tokens. Only a positive match
-        // can replace the current active badge.
-        if let Ok((credentials, config)) = read_live_snapshot() {
-            let detected = store
-                .zcode_accounts
-                .iter()
-                .find(|a| a.credentials_json == credentials && a.config_json == config)
-                .map(|a| a.id.clone());
-            if detected.is_some() && store.active_zcode_account_id != detected {
-                store.active_zcode_account_id = detected;
-                changed = true;
+        let detected = read_live_snapshot().ok().and_then(|(c,_)|
+            matching_login(&store.zcode_accounts,&c));
+        if store.active_zcode_account_id != detected {
+            if let Some(a)=store.zcode_accounts.iter_mut().find(|a|Some(&a.id)==detected.as_ref()) {
+                a.activated_at=Some(Utc::now());
             }
+            store.active_zcode_account_id=detected;
+            changed=true;
         }
         // A plan recorded before activation stamps cannot be attributed to the account.
         for account in &mut store.zcode_accounts {
@@ -113,6 +142,8 @@ pub async fn capture_zcode_account(name: String) -> Result<ZcodeAccountInfo, Str
                 .context("ZCode credentials.json is invalid")?;
             serde_json::from_str::<serde_json::Value>(&config_json)
                 .context("ZCode config.json is invalid")?;
+            anyhow::ensure!(valid_login(&credentials_json), "Sign in to ZCode first");
+            anyhow::ensure!(matching_login(&store.zcode_accounts,&credentials_json).is_none(), "This sign-in is already saved");
             let now = Utc::now();
             let account = ZcodeAccount {
                 id: Uuid::new_v4().to_string(),
@@ -196,7 +227,10 @@ fn activate_zcode_account_on_disk(id: String) -> Result<bool, String> {
     let mut restart = None;
     let result = with_store(|store| {
         recover_switch(store.active_zcode_account_id.as_deref())?;
-        anyhow::ensure!(store.active_zcode_account_id.as_ref() != Some(&id), "ZCode уже активен");
+        let live=read_live_snapshot().ok();
+        let detected=live.as_ref().and_then(|(c,_)| matching_login(&store.zcode_accounts,c));
+        anyhow::ensure!(detected.as_ref()!=Some(&id), "ZCode уже активен");
+        anyhow::ensure!(detected.is_some() || !live.is_some_and(|(c,_)|valid_login(&c)), "Save the current ZCode sign-in before switching");
         let account = store.zcode_accounts.iter().find(|a| a.id == id).context("ZCode account not found")?;
         let new = [account.credentials_json.clone(), account.config_json.clone()];
         for data in &new {
@@ -207,8 +241,10 @@ fn activate_zcode_account_on_disk(id: String) -> Result<bool, String> {
         fs::create_dir_all(credentials.parent().context("Invalid ZCode path")?)?;
         restart = close_zcode()?;
         let old = [read_optional(&credentials)?, read_optional(&config)?];
+        let prior=old[0].as_ref().and_then(|c|matching_login(&store.zcode_accounts,c));
+        anyhow::ensure!(prior==detected,"ZCode sign-in changed. Refresh first.");
         if let Some(active) = store.zcode_accounts.iter_mut()
-            .find(|a| Some(&a.id) == store.active_zcode_account_id.as_ref()) {
+            .find(|a| Some(&a.id) == prior.as_ref()) {
             let previous = old[0].as_ref().context("Нет текущих данных входа ZCode")?;
             let settings = old[1].as_ref().context("Нет текущих настроек ZCode")?;
             for data in [previous, settings] {
@@ -254,6 +290,9 @@ pub async fn delete_zcode_account(id: String) -> Result<(), String> {
             crate::backups::before_delete(store)?;
             let before = store.zcode_accounts.len();
             store.zcode_accounts.retain(|a| a.id != id);
+            if let Some(map) = store.extra.get_mut("other_usage_v1").and_then(serde_json::Value::as_object_mut) {
+                map.remove(&id);
+            }
             if store.zcode_accounts.len() == before {
                 anyhow::bail!("ZCode account not found");
             }
@@ -352,12 +391,6 @@ fn start_zcode(_: Option<&str>) -> Result<bool> { Ok(false) }
 // calling the API ourselves: the OAuth token lives in credentials.json, which
 // ZCode encrypts with a device-bound key we deliberately never decrypt.
 //
-// ponytail: log scraping, keyed on the first field of the object ZCode logs.
-// Anchoring on the URL instead would match the `"url"` field near the object's
-// end and parse whatever came after it. Swap this for a direct billing call if
-// that endpoint's query parameters ever get documented.
-const BALANCE_LOG_MARKER: &str = "{\"balanceCount\"";
-
 fn zcode_log_dir() -> Result<PathBuf> { Ok(zcode_dir()?.join("logs")) }
 
 /// Newest ZCode log files first, capped at a few days so a long-idle install
@@ -415,41 +448,43 @@ fn entry_time(text: &str, idx: usize) -> Option<DateTime<Local>> {
 fn newest_balance_in(
     text: &str,
     since: DateTime<Local>,
-) -> Option<(Vec<ZcodePlanEntry>, Vec<ZcodeBalance>)> {
-    let mut search_end = text.len();
-    let mut newest: Option<(Vec<ZcodePlanEntry>, Vec<ZcodeBalance>)> = None;
-
-    for _ in 0..40 {
-        let Some(start) = text[..search_end].rfind(BALANCE_LOG_MARKER) else { break };
-        search_end = start;
-        // Entries written before this snapshot went live belong to whoever was
-        // signed in then. Reading past that point is how a parked account ended
-        // up wearing another account's plan.
-        match entry_time(text, start) {
-            Some(at) if at >= since => {}
-            Some(_) => break,
-            None => continue,
-        }
-        let Some(raw) = json_object_at(text, start) else { continue };
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else { continue };
-
+) -> Option<ZcodePlanInfo> {
+    for line in text.lines().rev() {
+        if !(line.contains("/zcode-plan/billing/balance") || line.contains("\"balanceCount\"")) {continue}
+        let Some(at)=entry_time(line,0) else {continue};
+        if at<since {break}
+        let Some(raw)=json_object_at(line,0) else {continue};
+        let Ok(value)=serde_json::from_str::<serde_json::Value>(raw) else {continue};
+        if value["success"]==false || value.pointer("/payload/code").and_then(|v|v.as_i64()).is_some_and(|n|n!=0){continue}
         let balances = value
-            .get("balances")
-            .or_else(|| value.pointer("/payload/data/balances"))
+            .pointer("/payload/data/balances")
+            .or_else(|| value.get("balances"))
             .and_then(|v| serde_json::from_value::<Vec<ZcodeBalance>>(v.clone()).ok())
             .unwrap_or_default();
         let plans = value
             .pointer("/payload/data/plans")
+            .or_else(||value.get("plans"))
             .and_then(|v| serde_json::from_value::<Vec<ZcodePlanEntry>>(v.clone()).ok())
             .unwrap_or_default();
 
-        if !plans.is_empty() || !balances.is_empty() {
-            return Some((plans, balances));
+        let email=["/payload/data/email","/payload/data/user/email","/payload/data/account/email"].iter()
+            .find_map(|path|value.pointer(path)?.as_str()).filter(|v|v.contains('@')).map(str::to_owned);
+        if !plans.is_empty() || !balances.is_empty() || email.is_some() {
+            return Some(ZcodePlanInfo{plans,balances,email,captured_at:Some(at.with_timezone(&Utc))})
         }
-        newest.get_or_insert((plans, balances));
     }
+    None
+}
 
-    newest
+#[test]
+fn balance_order_and_timestamp(){
+    let line=r#"[2026-12-10 16:17:04.990] [host] {"durationMs":5,"payload":{"code":0,"data":{"balances":[{"total_units":20,"remaining_units":10}],"user":{"email":"a@example.org"}}},"url":"/api/v1/zcode-plan/billing/balance"}"#;
+    let at=entry_time(line,0).unwrap();
+    let result=newest_balance_in(line,at).unwrap();
+    assert_eq!(result.balances[0].remaining_units,Some(10));
+    assert_eq!(result.email.as_deref(),Some("a@example.org"));
+    assert_eq!(result.captured_at,Some(at.with_timezone(&Utc)));
+    assert!(newest_balance_in(line,at+chrono::Duration::seconds(1)).is_none());
 }
 
 fn read_live_plan(since: DateTime<Utc>) -> Option<ZcodePlanInfo> {
@@ -460,8 +495,7 @@ fn read_live_plan(since: DateTime<Utc>) -> Option<ZcodePlanInfo> {
         // actually carries plans. ZCode's most recent call is regularly empty
         // (a transient answer, or one made before the session settled), and
         // taking it at face value hid plans the account really holds.
-        let Some((plans, balances)) = newest_balance_in(&text, since) else { continue };
-        return Some(ZcodePlanInfo { plans, balances, captured_at: Some(Utc::now()) });
+        if let Some(plan)=newest_balance_in(&text,since){return Some(plan)}
     }
     None
 }
@@ -525,6 +559,23 @@ pub async fn import_zcode_account_from_file(name: String, path: String) -> Resul
 mod tests {
     use super::{entitlement, recover_pair, PendingSwitch};
     use std::fs;
+
+    // A rotated ZCode login must not match another snapshot containing old keys.
+    #[test]
+    fn match_single_identity_after_rotation() {
+        let snapshot = |id:&str, credentials:&str| crate::types::ZcodeAccount {
+            id:id.into(), name:id.into(), credentials_json:credentials.into(),
+            config_json:"{}".into(), created_at:chrono::Utc::now(), plan:None, activated_at:None,
+        };
+        let single=r#"{"account-provider:x:account:1":"old"}"#;
+        let multiple=r#"{"account-provider:x:account:1":"old","account-provider:x:account:2":"prev"}"#;
+        let live=r#"{"account-provider:x:account:1":"rotated"}"#;
+        let mut rows=vec![snapshot("prior",multiple),snapshot("current",single)];
+        assert_eq!(super::matching_login(&rows,live).as_deref(),Some("current"));
+        rows.push(snapshot("ambiguous",single));
+        assert!(super::matching_login(&rows,live).is_none());
+        assert!(!super::valid_login("{}"));
+    }
 
     // A failed second replacement or store commit must not mix two profiles.
     #[test]

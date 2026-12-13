@@ -82,10 +82,13 @@ pub async fn list_accounts() -> Result<Vec<AccountInfo>, String> {
 
 fn list_accounts_from_disk() -> Result<Vec<AccountInfo>, String> {
     let _ = reconcile_active_account_with_current_auth();
-    let _ = crate::auth::switcher::reconcile_active_claude_account();
+    let session = crate::auth::switcher::reconcile_active_claude_account();
     let store = load_accounts().map_err(|e| e.to_string())?;
     let active_id = store.active_account_id.as_deref();
-    let active_claude_id = store.active_claude_account_id.as_deref();
+    let active_claude_id = match &session {
+        Ok(crate::auth::switcher::ClaudeReconcileResult::MatchedAccount(id)) => Some(id.as_str()),
+        _ => None,
+    };
 
     let accounts: Vec<AccountInfo> = store
         .accounts
@@ -319,7 +322,7 @@ pub async fn add_claude_account_from_credentials_text(
     ))
 }
 
-static SWITCH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(super) static SWITCH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static PENDING_CODEX_RESTART: std::sync::Mutex<Option<crate::commands::process::CodexRestartTarget>> =
     std::sync::Mutex::new(None);
 
@@ -433,6 +436,10 @@ fn switch_codex_account_on_disk(account_id: String) -> Result<(), String> {
         }
     }
 
+    #[cfg(windows)]
+    if LocalDesktopState::recover_replay(&desktop_db).is_err() {
+        crate::applog::log("WARN","Interrupted draft replay unavailable; text copies retained");
+    }
     let chat = match (before_close, capture_chat()) {
         (Some(before), Some(after)) => Some(before.with_after_close(after)),
         (before, after) => after.or(before),

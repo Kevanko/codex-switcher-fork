@@ -1,5 +1,6 @@
+import { AccountRow } from "./AccountLayout";
 import { type AccountWithUsage } from "../types";
-import { type AccountLook, colorHex } from "../lib/accountLooks";
+import { type AccountLook } from "../lib/accountLooks";
 import { type Locale, locale_label, type AppText } from "../i18n";
 import {
   getRemainingPercent,
@@ -11,6 +12,7 @@ import {
   PlanMark,
   describeFault,
   ResetBadge,
+  WarmMark,
   formatResetCountdown,
   formatLastUsed,
   isRateLimitedUsage,
@@ -20,18 +22,16 @@ import {
 } from "../lib/accountPresentation";
 import { isAccountDead, getAccountFault, getVisibleLimitWindows } from "../lib/usageModel";
 import {
-  type CSSProperties,
   useRef,
   useState,
   useEffect, useLayoutEffect,
 } from "react";
-import { ProfileMark, LookPicker } from "./AccountLookPicker";
+import { LookPicker } from "./AccountLookPicker";
 import { useAccountClock } from "../hooks/useAccountClock";
 import {
   Ban,
   KeyRound,
   ShieldCheck,
-  Check,
   Mail,
   Zap,
   PencilLine,
@@ -46,6 +46,7 @@ import {
 
 // ── Account Row (left panel list item) ────────────────────────────────────────
 export function AccountListRow({
+  warm, checking,
   account,
   selected,
   isActiveAcc,
@@ -55,6 +56,8 @@ export function AccountListRow({
   look,
   locale,
 }: {
+  warm: boolean;
+  checking: boolean;
   account: AccountWithUsage;
   selected: boolean;
   isActiveAcc: boolean;
@@ -71,9 +74,9 @@ export function AccountListRow({
   const planVisual = getDisplayedPlan(account, signInNeeded);
   const dead = isAccountDead(account);
   const fault = getAccountFault(account);
-  const tint = signInNeeded ? undefined : colorHex(look?.color);
   const windows = signInNeeded ? [] : getActiveResetItems(account, locale);
 
+  const hot = (warm || checking) && windows.find(w => w.warmTarget && Math.round(w.remaining ?? 0) === 100);
   const maskEmail = (email: string) => {
     if (!masked) return email;
     const [u, d] = email.split("@");
@@ -82,39 +85,19 @@ export function AccountListRow({
   };
 
   return (
-    <button
-      type="button"
+    <AccountRow title={account.name} subtitle={account.email ? maskEmail(account.email) : undefined}
+      selected={selected} active={isActiveAcc} ru={locale === "ru"} muted={signInNeeded} look={look}
+      onClick={onClick} onContextMenu={onContextMenu}
+      paid={planVisual.premium && !subscriptionEnded && !dead && !signInNeeded}
+      tier={!signInNeeded && planVisual.premium && planVisual.colorVar ? planVisual.tone : undefined}
       className={[
-        "acc-row",
-        selected ? "is-selected" : "",
-        isActiveAcc ? "is-active-acc" : "",
         remaining === 0 && !fault && !signInNeeded && !isRateLimitedUsage(account) ? "is-exhausted" : "",
         dead && !signInNeeded ? "is-dead" : "",
         signInNeeded ? "is-signin-needed" : "",
         fault === "deactivated" ? "is-deactivated" : "",
         !planVisual.premium && !dead ? "is-free" : "",
       ].join(" ")}
-      title={account.name}
-      data-tier={!signInNeeded && planVisual.premium && planVisual.colorVar ? planVisual.tone : undefined}
-      data-tinted={tint ? "" : undefined}
-      style={tint ? ({ "--tint": tint } as CSSProperties) : undefined}
-      onClick={onClick}
-      aria-pressed={selected}
-      onKeyDown={(event) => {
-        if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
-        const row = event.currentTarget;
-        const other = event.key === "ArrowDown" ? row.nextElementSibling : row.previousElementSibling;
-        if (!(other instanceof HTMLButtonElement) || !other.classList.contains("acc-row")) return;
-        event.preventDefault();
-        other.focus();
-        other.click();
-      }}
-      onContextMenu={onContextMenu}
-    >
-      <ProfileMark look={look} />
-      <span className="acc-main">
-        <span className="acc-top">
-          <span className="acc-name" data-paid={planVisual.premium && !subscriptionEnded && !dead && !signInNeeded || undefined}>{account.name}</span>
+      badges={<>
           <PlanMark locale={locale} plan={planVisual} lapsed={subscriptionEnded} />
           {fault === "deactivated" && (
             <span className="acc-closed" title={describeFault("deactivated", locale).detail}>
@@ -138,15 +121,8 @@ export function AccountListRow({
               <Mail size={12} />
             </span>
           ))}
-          {isActiveAcc && <span className="acc-active-tag" title={locale_label("Активный аккаунт", "Active account", locale)}>
-            <Check size={12} aria-hidden="true" /><span>{locale_label("активен", "active", locale)}</span>
-          </span>}
-        </span>
-        {account.email && (
-          <span className="acc-sub">{maskEmail(account.email)}</span>
-        )}
-        {/* Shown only in "detailed" density (CSS). */}
-        {!signInNeeded && <span className="acc-extra">
+      </>}
+      extra={!signInNeeded && <>
           {(() => {
             const next = getVisibleLimitWindows(account).filter((w) => w.resetsAt).sort((a, b) => (a.resetsAt ?? 0) - (b.resetsAt ?? 0))[0];
             const parts = [planVisual.label];
@@ -154,9 +130,8 @@ export function AccountListRow({
             if (account.last_used_at) parts.push(formatLastUsed(account.last_used_at, locale));
             return parts.join(" · ");
           })()}
-        </span>}
-      </span>
-      {!signInNeeded && <span className="acc-right">
+      </>}>
+      {!signInNeeded && <>
         {fault ? (
           <span className="acc-fault">{describeFault(fault, locale).short}</span>
         ) : isRateLimitedUsage(account) ? (
@@ -167,10 +142,11 @@ export function AccountListRow({
           <>
             {/* Compact density: just the tightest remaining %. */}
             <span className="acc-pct">
+              {hot && <WarmMark active={!!hot.resetsAt} checking={checking} locale={locale} />}
               {remaining !== null ? `${Math.round(remaining)}%` : "—"}
             </span>
             <span className="acc-pct-r" style={{ color: resetColor(remaining) }}>
-              {shortCountdown(windows.filter((w) => w.resetsAt).sort((a, b) => (a.remaining ?? 100) - (b.remaining ?? 100))[0]?.resetsAt, locale)}
+              {checking && hot && hot.idle ? hot.fullTime : shortCountdown(windows.filter((w) => w.resetsAt).sort((a, b) => (a.remaining ?? 100) - (b.remaining ?? 100))[0]?.resetsAt, locale)}
             </span>
             {/* Otherwise one thin line per quota window: 5h, weekly, monthly… */}
             <span className="acc-wins">
@@ -181,7 +157,7 @@ export function AccountListRow({
                 const burning = blocked && (w.remaining ?? 0) > 0;
                 return (
                 <span key={w.key} className="acc-win" title={burning ? locale_label("недоступно: другой лимит исчерпан", "unavailable: another limit is used up", locale) : w.label}>
-                  <span className="acc-win-l">{w.short}</span>
+                  <span className="acc-win-l">{hot === w && <WarmMark active={!!w.resetsAt} checking={checking} locale={locale} />}{w.short}</span>
                   <span className="acc-win-bars">
                     <span className="meter acc-win-m">
                       {w.remaining !== null && <span
@@ -198,8 +174,8 @@ export function AccountListRow({
                   <span className="acc-win-p">
                     {w.remaining !== null ? `${Math.round(w.remaining)}%` : "—"}
                   </span>
-                  <span className="acc-win-r" style={{ color: resetColor(w.remaining) }} title={w.resetsAt ? locale_label("сброс ", "resets ", locale) + formatResetAt(w.resetsAt, locale) : undefined}>
-                    {shortCountdown(w.resetsAt, locale)}
+                  <span className="acc-win-r" style={{ color: resetColor(w.remaining) }} title={w.idle ? w.fullTime + locale_label(" с первого запроса", " from first request", locale) : w.resetsAt ? locale_label("сброс ", "resets ", locale) + formatResetAt(w.resetsAt, locale) : undefined}>
+                    {w.idle ? (checking ? w.fullTime : w.short) : shortCountdown(w.resetsAt, locale)}
                   </span>
                 </span>
                 );
@@ -207,8 +183,8 @@ export function AccountListRow({
             </span>
           </>
         )}
-      </span>}
-    </button>
+      </>}
+    </AccountRow>
   );
 }
 

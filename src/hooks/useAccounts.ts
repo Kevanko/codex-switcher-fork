@@ -8,7 +8,7 @@ import type {
   MailCode,
 } from "../types";
 import { invokeBackend, isTauriRuntime, type FileSource } from "../lib/platform";
-import { nextQuotaRefreshAt } from "../lib/usageModel";
+import { confirmedDeadline, nextQuotaRefreshAt } from "../lib/usageModel";
 
 type SignInIssue = NonNullable<AccountInfo["last_sign_in_issue"]>;
 
@@ -74,6 +74,7 @@ function applyUsageResult(account: AccountWithUsage, usage: UsageInfo): AccountW
     ...account,
     deactivated: account.deactivated || usage.error_kind === "deactivated",
     last_sign_in_issue: fresh ? null : nextIssue ?? account.last_sign_in_issue,
+    confirmedWindowReset: confirmedDeadline(account, usage, Date.now()),
     cached_usage: fresh ? usage : account.cached_usage,
     cached_usage_updated_at: fresh ? new Date().toISOString() : account.cached_usage_updated_at,
     usage,
@@ -191,7 +192,7 @@ export function useAccounts() {
         // Preserve existing usage data when just updating account info
         setAccounts((prev) => {
           const usageMap = new Map(
-            prev.map((a) => [a.id, { usage: a.usage, usageLoading: a.usageLoading, usageWarning: a.usageWarning }])
+            prev.map((a) => [a.id, a])
           );
           return accountList.map((a) => {
             const hydrated = hydrateAccountUsage(a);
@@ -199,6 +200,7 @@ export function useAccounts() {
             return {
               ...hydrated,
               usage: preserved?.usage ?? hydrated.usage,
+              confirmedWindowReset: preserved?.confirmedWindowReset,
               usageLoading: preserved?.usageLoading ?? hydrated.usageLoading,
               usageWarning: preserved?.usageWarning ?? hydrated.usageWarning,
             };
@@ -374,6 +376,7 @@ export function useAccounts() {
     accountId: string,
     options?: { force?: boolean }
   ) => {
+    if (!options?.force && Date.now() < (usageBlockedUntilRef.current[accountId] ?? 0)) return;
     const generation = sessionGenRef.current[accountId] ?? 0;
     const isCurrent = () => (sessionGenRef.current[accountId] ?? 0) === generation;
     const previous = usageInFlight.current.get(accountId);
@@ -808,7 +811,7 @@ export function useAccounts() {
     const dueAt = (a: AccountWithUsage) => nextQuotaRefreshAt(a,
       usageAttemptAtRef.current[a.id] ?? 0, usageBlockedUntilRef.current[a.id] ?? 0);
     const refreshDue = () => {
-      if (document.hidden || !navigator.onLine) return;
+      if (!navigator.onLine) return;
       const now = Date.now();
       const due = accountsRef.current.filter(a => dueAt(a) <= now);
       if (due.length) void refreshUsage(due).catch(() => {});
@@ -816,7 +819,7 @@ export function useAccounts() {
     let timer: number | undefined;
     const schedule = () => {
       window.clearTimeout(timer);
-      if (document.hidden || !navigator.onLine) return;
+      if (!navigator.onLine) return;
       const next = accountsRef.current.reduce((min, a) => Math.min(min, dueAt(a)), Infinity);
       if (Number.isFinite(next)) {
         const delay = Math.max(0, next - Date.now());

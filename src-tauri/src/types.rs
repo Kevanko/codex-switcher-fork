@@ -100,6 +100,7 @@ pub struct ZcodeAccount {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ZcodeAccountInfo {
+    pub activated_at: Option<DateTime<Utc>>,
     pub id: String,
     pub name: String,
     pub is_active: bool,
@@ -1095,6 +1096,8 @@ mod tests {
 /// shows the figures from the moment it was captured.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct ZcodePlanInfo {
+    #[serde(default)]
+    pub email: Option<String>,
     #[serde(default)]
     pub plans: Vec<ZcodePlanEntry>,
     #[serde(default)]

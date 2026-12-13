@@ -9,7 +9,7 @@ import {
   type AccountFaultKind,
 } from "./usageModel";
 import { type PlanVisual, getPlanVisual } from "./accountVisuals";
-import { RotateCcw, Users, Crown } from "lucide-react";
+import { RotateCcw, Users, Crown, Flame } from "lucide-react";
 
 
 export const NEAR_LIMIT_REMAINING_THRESHOLD = 10;
@@ -188,11 +188,24 @@ export function getActiveResetItems(account: AccountWithUsage, locale: Locale) {
     label: windowName(w.windowMinutes, w.kind, locale, false),
     short: windowName(w.windowMinutes, w.kind, locale, true),
     resetsAt: w.resetsAt,
+    idle: w.idle,
+    warmTarget: w.key !== "weekly" || account.usage?.primary_used_percent == null,
+    fullTime: w.windowMinutes === 300 ? (locale === "ru" ? "5ч 00м" : "5h 00m") : (w.windowMinutes === 10080 ? "7" : "30") + (locale === "ru" ? "д 00ч" : "d 00h"),
     remaining: getUsageRemaining(w.usedPercent),
     tone: getLimitTone(getUsageRemaining(w.usedPercent)),
     /** How far through the window we are (0-100): the "XP bar" towards the reset. */
     elapsed: getResetProgressPercentForWindow(w),
   }));
+}
+
+export function WarmMark({ active, checking, locale }: { active: boolean; checking: boolean; locale: Locale }) {
+  active = active && !checking;
+  const title = active ? locale_label("Прогрев подтверждён", "Warm-up confirmed", locale)
+    : checking ? locale_label("Проверяем запуск таймера", "Checking timer", locale)
+    : locale_label("Прогрев включён · ждём запуска", "Warm-up enabled · awaiting start", locale);
+  return <span role="img" aria-label={title} title={title} className={"warm-mark" + (active ? " running" : "")}>
+    <Flame size={13} strokeWidth={2} fill={active ? "currentColor" : "none"} />
+  </span>;
 }
 
 // Spendable "limit resets": how many the account has, and whether one would apply now.

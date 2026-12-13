@@ -1,5 +1,5 @@
-import { useEffect, useId, useRef, useState } from "react";
-import { dismissAfterFade } from "./ModalDialog";
+import { useEffect, useRef, useState } from "react";
+import { ModalDialog } from "./ModalDialog";
 import {
   ArrowUpFromLine,
   ClipboardPaste,
@@ -93,8 +93,8 @@ export function AddAccountModal({
   const isClaude = provider === "claude" && !isReauthorize;
   const initialTab = isClaude ? "auto" : "oauth";
   const [activeTab, setActiveTab] = useState<Tab>(initialTab);
-  const titleId = useId();
-  const dialogRef = useRef<HTMLDialogElement>(null);
+
+
   const [name, setName] = useState("");
   const [fileSource, setFileSource] = useState<FileSource | null>(null);
   const [loading, setLoading] = useState(false);
@@ -122,12 +122,6 @@ export function AddAccountModal({
   const draftStatus = hasDraft ? (oauthPending ? "signing-in" : "editing") : null;
 
   useEffect(() => { onDraftChange?.(draftStatus); }, [draftStatus, onDraftChange]);
-
-  useEffect(() => {
-    const dialog = dialogRef.current;
-    if (isOpen && dialog && !dialog.open) dialog.showModal();
-    return () => { if (dialog?.open) dialog.close(); };
-  }, [isOpen]);
 
   useEffect(() => {
     if (!loginCode?.received_at) return;
@@ -228,9 +222,9 @@ export function AddAccountModal({
 
   const dismiss = () => {
     if (confirmClearSession) { if (!loading) setConfirmClearSession(false); return; }
-    if (signInCompleted) { dismissAfterFade(dialogRef.current, finishForm); return; }
-    if (!isReauthorize) dismissAfterFade(dialogRef.current, minimize);
-    else if (!loading && !cancelling) dismissAfterFade(dialogRef.current, discard);
+    if (signInCompleted) { finishForm(); return; }
+    if (!isReauthorize) minimize();
+    else if (!loading && !cancelling) discard();
   };
 
   const selectTab = (tab: Tab) => {
@@ -387,15 +381,10 @@ export function AddAccountModal({
   const submitDisabled = busy || confirmDiscard;
 
   return (
-    <dialog
-      ref={dialogRef}
-      className="config-panel add-account-panel"
-      aria-labelledby={titleId}
-      onCancel={(event) => { event.preventDefault(); dismiss(); }}
-    >
+    <ModalDialog account label={isReauthorize ? t.addAccount.reauthTitle : isClaude ? t.addAccount.claudeTitle : t.addAccount.title} onClose={dismiss}>
         <div className="config-header">
           <div>
-            <h2 id={titleId}>
+            <h2>
               {isReauthorize
                 ? t.addAccount.reauthTitle
                 : isClaude
@@ -783,6 +772,6 @@ export function AddAccountModal({
             </button>
           </div>
         </div>
-    </dialog>
+    </ModalDialog>
   );
 }

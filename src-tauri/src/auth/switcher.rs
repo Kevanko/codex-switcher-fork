@@ -54,7 +54,10 @@ pub fn read_claude_session() -> Result<Option<ClaudeCredentialsFile>> {
     let Some(map) = read_claude_credentials_json()? else {
         return Ok(None);
     };
-    if !map.contains_key("claudeAiOauth") {
+    let Some(oauth) = map.get("claudeAiOauth") else { return Ok(None) };
+    if ["accessToken", "refreshToken"].iter().all(|key| {
+        oauth.get(*key).and_then(|v| v.as_str()).unwrap_or_default().trim().is_empty()
+    }) {
         return Ok(None);
     }
     serde_json::from_value(serde_json::Value::Object(map))

@@ -138,7 +138,7 @@ fn keep_local_choice(db: &Connection, source: &str, destination: &str, now: i64)
     Ok(())
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct LocalDesktopState {
     route: Option<Value>,
     drafts: Map<String, Value>,
@@ -195,6 +195,36 @@ impl LocalDesktopState {
 
     pub(crate) fn has_draft(&self) -> bool {
         !self.drafts.is_empty()
+    }
+
+    // The second desktop shutdown can outlive Switcher. Keep structured drafts
+    // encrypted until the owner-checked transaction actually commits.
+    #[cfg(windows)]
+    pub(crate) fn stage_replay(&self, db: &Path, destination: &str) -> Result<()> {
+        let path = db.with_extension("switcher-pending");
+        let mut envelope = crate::types::AccountsStore::default();
+        envelope.extra.insert("draft_replay".into(), serde_json::to_value((destination, self))?);
+        super::storage::replace_private_file(&path, &super::credential_storage::encode(&envelope)?)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn recover_replay(db: &Path) -> Result<bool> {
+        let path = db.with_extension("switcher-pending");
+        if !path.is_file() || path.metadata()?.modified()?.elapsed().unwrap_or_default() > Duration::from_secs(86400) {
+            return Ok(false);
+        }
+        let bytes = std::fs::read(&path)?;
+        anyhow::ensure!(super::credential_storage::is_protected(&bytes));
+        let mut envelope = super::credential_storage::decode(&bytes)?;
+        let (owner, state): (String, Self) = serde_json::from_value(
+            envelope.extra.remove("draft_replay").ok_or_else(||anyhow::anyhow!("Missing draft state"))?
+        )?;
+        if !Self::owner_confirmed(db, &owner)? {return Ok(false)}
+        let inserted = state.replay_draft(db, &owner)?;
+        if inserted || !state.needs_draft_replay(db,&owner)? {
+            if Self::owner_confirmed(db,&owner)? {std::fs::remove_file(path)?;}
+        }
+        Ok(inserted)
     }
 
     pub(crate) fn owner_confirmed(path: &Path, destination: &str) -> Result<bool> {
@@ -508,6 +538,17 @@ mod tests {
         write_value(&db, "atom", DRAFTS, &json!({(closed): {"prompt": "last edit before close"}}))?;
         let after_close = LocalDesktopState::capture(&path, "old")?.unwrap();
         let chat = chat.with_after_close(after_close);
+        #[cfg(windows)]
+        {
+            chat.stage_replay(&path, &destination)?;
+            assert!(!LocalDesktopState::recover_replay(&path)?);
+            write_value(&db, "global", CONTENT_OWNER, &json!("new"))?;
+            assert!(LocalDesktopState::recover_replay(&path)?);
+            assert_eq!(read_drafts(&db)?[&key], draft);
+            assert!(!LocalDesktopState::recover_replay(&path)?);
+            write_value(&db, "global", CONTENT_OWNER, &json!("old"))?;
+            write_value(&db, "atom", DRAFTS, &json!({}))?;
+        }
         chat.restore(&path, &destination, false)?;
         assert_eq!(read_value(&db, &destination, ROUTE)?, Some(route.clone()));
         let newer = json!({"prompt": "New input"});

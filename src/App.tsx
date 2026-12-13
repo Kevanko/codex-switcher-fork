@@ -1,3 +1,5 @@
+import { AccountToolbar } from "./components/AccountLayout";
+import { type ClientProfile } from "./components/ClientProfiles";
 import {
   isTauriRuntime,
   invokeBackend,
@@ -15,6 +17,7 @@ import {
   translations,
   locale_label,
 } from "./i18n";
+import { useQuotaActions } from "./hooks/useQuotaActions";
 import { useAccounts } from "./hooks/useAccounts";
 import {
   useState,
@@ -24,7 +27,6 @@ import {
   useEffect,
   useMemo,
   type CSSProperties,
-  startTransition,
 } from "react";
 import { type AddAccountDraftStatus } from "./components/AddAccountModal";
 import {
@@ -34,7 +36,7 @@ import {
   type UsageInfo,
 } from "./types";
 import { type ConfigModalMode, ShareAccountModal, ConfigModal } from "./components/AccountDialogs";
-import { ActionDialog, type DialogAction } from "./components/ModalDialog";
+import { ModalDialog, ActionDialog, type DialogAction } from "./components/ModalDialog";
 import {
   type AccentPreset,
   accentPresets,
@@ -76,9 +78,8 @@ import {
   Copy,
   Square,
   X,
-  Search,
   Loader2,
-  RefreshCcw,
+  Flame,
   Plus,
   FilePenLine,
   WifiOff,
@@ -204,6 +205,7 @@ function App() {
   } = useAccounts();
 
   const [addProvider, setAddProvider] = useState<ProviderTab | null>(null);
+  const [otherDraft, setOtherDraft] = useState("");
   const [codexDraft, setCodexDraft] = useState<AddAccountDraftStatus | null>(null);
   const [claudeDraft, setClaudeDraft] = useState<AddAccountDraftStatus | null>(null);
   const [activeProvider, setActiveProvider] = useState<ProviderTab>(() => readActiveTab().activeProvider);
@@ -261,6 +263,15 @@ function App() {
   const [hideAllEmails, setHideAllEmails] = useState(false);
   const [isWindowMaximized, setIsWindowMaximized] = useState(false);
   const [selectedId, setSelectedId] = useState<Record<ProviderTab, string | null>>({ codex: null, claude: null });
+  const [clients, setClients] = useState<ClientProfile[]>([]);
+  const [linked, setLinked] = useState<{is_active:boolean}[]>([]);
+  const [claudeDetected, setClaudeDetected] = useState(false);
+  const loadClients = useCallback(async () => {
+    const list=isTauriRuntime() ? (await invokeBackend<ClientProfile[]>("list_cli_profiles")).reverse() : [];
+    setClients(list);
+    return list;
+  }, []);
+  useEffect(() => { void loadClients().catch(() => showWarmupToast(resolvedLanguage === "ru" ? "Ошибка загрузки профилей" : "Could not load profiles", true)); }, [loadClients, backupRevision]);
   const [zcodeAccounts, setZcodeAccounts] = useState<ZcodeAccountInfo[]>([]);
   const [contextMenu, setContextMenu] = useState<{ id: string; x: number; y: number } | null>(null);
   const [renameRequestId, setRenameRequestId] = useState<string | null>(null);
@@ -442,6 +453,8 @@ function App() {
     void invokeBackend<ClaudeTokenAccountInfo[]>("list_claude_token_accounts")
       .then(setClaudeTokens)
       .catch(() => {});
+    if (isTauriRuntime()) void invokeBackend<{is_active:boolean}[]>("list_linked_accounts")
+      .then(setLinked).catch(() => {});
     void invokeBackend<ZcodeAccountInfo[]>("list_zcode_accounts")
       .then(setZcodeAccounts)
       .catch(() => {});
@@ -508,6 +521,9 @@ function App() {
       if (status === "unknown" && claudeFileStatusRef.current !== "unknown") {
         setClaudeUnknownToast(true);
       }
+      setClaudeDetected(status === "unknown");
+      if (status !== "unknown") setClaudeUnknownToast(false);
+      if (tabView === "accounts" && activeProvider === "claude") await loadAccounts(true);
       claudeFileStatusRef.current = status;
     };
     void check();
@@ -519,7 +535,7 @@ function App() {
       window.clearInterval(id);
       window.removeEventListener("focus", onFocus);
     };
-  }, [checkClaudeFileStatus]);
+  }, [checkClaudeFileStatus, activeProvider, tabView, loadAccounts]);
 
   // Same watch for Codex: a login done inside Codex itself should be offered
   // for adding, not silently ignored.
@@ -652,6 +668,9 @@ function App() {
     clearTimeout(toastTimer.current);
     toastTimer.current = setTimeout(() => setWarmupToast(null), ms);
   }, []);
+
+  const [batch, setBatch] = useState<string[] | null>(null);
+  const quota = useQuotaActions(accounts, resolvedLanguage === "ru", refreshSingleUsage, showWarmupToast);
 
   // One wording for every refresh path. A replayed snapshot is not "refreshed":
   // the server refused the saved sign-in and these are old numbers.
@@ -966,11 +985,11 @@ function App() {
           <button type="button" className={"tab" + (tabView === "accounts" && activeProvider === "claude" ? " is-active" : "")} onClick={() => { setTabView("accounts"); setActiveProvider("claude"); }}>
             <Sparkles size={13} /> Claude <span className="t-count">{providerCounts.claude}</span>
           </button>
-          <button type="button" className={"tab" + (tabView === "gateway" ? " is-active" : "")} onClick={() => setTabView("gateway")} title="Claude CLI tokens">
-            <KeyRound size={13} /> CLI <span className="t-count">{claudeTokens.length}</span>
+          <button type="button" className={"tab" + (tabView === "zai" ? " is-active" : "")} onClick={() => setTabView("zai")} title="ZCode · OpenCode">
+            <Boxes size={13} /> {locale_label("Остальные", "Others", resolvedLanguage)} <span className="t-count">{zcodeAccounts.length + linked.length}</span>
           </button>
-          <button type="button" className={"tab" + (tabView === "zai" ? " is-active" : "")} onClick={() => setTabView("zai")} title="Z.ai Coding Plan / ZCode">
-            <Boxes size={13} /> Z.ai / ZCode <span className="t-count">{zcodeAccounts.length}</span>
+          <button type="button" className={"tab" + (tabView === "gateway" ? " is-active" : "")} onClick={() => setTabView("gateway")} title={locale_label("Ключи API и токены", "API keys and tokens",resolvedLanguage)}>
+            <KeyRound size={13} /> {locale_label("Ключи","Keys",resolvedLanguage)} <span className="t-count">{claudeTokens.length + clients.length}</span>
           </button>
         </div>
 
@@ -980,11 +999,11 @@ function App() {
         {tabView === "zai" || tabView === "gateway" ? (
           <div className="gstats">
             <div className="gstat">
-              <span className="gstat-n">{(tabView === "gateway" ? claudeTokens : zcodeAccounts).length}</span>
+              <span className="gstat-n">{tabView === "gateway" ? claudeTokens.length + clients.length : zcodeAccounts.length + linked.length}</span>
               <span className="gstat-l">{locale_label("ВСЕГО", "TOTAL", resolvedLanguage)}</span>
             </div>
             <div className="gstat gstat--ok">
-              <span className="gstat-n">{(tabView === "gateway" ? claudeTokens : zcodeAccounts).filter((a) => a.is_active).length}</span>
+              <span className="gstat-n">{(tabView === "gateway" ? claudeTokens : [...zcodeAccounts,...linked]).filter((a) => a.is_active).length}</span>
               <span className="gstat-l">{locale_label("АКТИВЕН", "ACTIVE", resolvedLanguage)}</span>
             </div>
           </div>
@@ -1048,12 +1067,13 @@ function App() {
 
       {/* ── Workbench ──────────────────────────────────────────────────────── */}
       {tabView === "gateway" ? (
-        <ClaudeTokenPanel looks={accountLooks} onLookChange={updateAccountLook} language={resolvedLanguage === "ru" ? "ru" : "en"} backupRevision={backupRevision} onTokensChange={setClaudeTokens} />
+        <ClaudeTokenPanel clients={clients} reloadClients={loadClients} looks={accountLooks} onLookChange={updateAccountLook} language={resolvedLanguage === "ru" ? "ru" : "en"} backupRevision={backupRevision} onTokensChange={setClaudeTokens} />
       ) : tabView === "zai" ? (
-        <ZcodePanel
+        <ZcodePanel draftName={otherDraft} setDraftName={setOtherDraft} clients={clients} openKeys={()=>setTabView("gateway")}
           backupRevision={backupRevision}
           language={resolvedLanguage === "ru" ? "ru" : "en"}
           onAccountsChange={setZcodeAccounts}
+          onLinksChange={setLinked}
           looks={accountLooks}
           onLookChange={updateAccountLook}
         />
@@ -1062,14 +1082,14 @@ function App() {
         {/* Left column: account list */}
         <div className="col-list">
           <div className="list-head">
-            <div className="search">
-              <Search size={14} />
-              <input
-                ref={searchInputRef}
-                placeholder={locale_label("поиск по имени или почте…", "search by name or email…", resolvedLanguage)}
-                value={accountSearchQuery}
-                onChange={(e) => startTransition(() => setAccountSearchQuery(e.target.value))}
-              />
+            <AccountToolbar<StatusFilter> ru={resolvedLanguage==="ru"} inputRef={searchInputRef}
+              placeholder={locale_label("Имя или почта","Name or email",resolvedLanguage)}
+              query={accountSearchQuery} onQuery={setAccountSearchQuery}
+              filters={STATUS_FILTERS} filter={statusFilter} onFilter={setStatusFilter}
+              onRefresh={()=>void handleRefreshAll()} refreshing={refreshingAll}
+              disabled={!!quota.pending || !!quota.queue.length}
+              onAdd={()=>setAddProvider(activeProvider)} addTitle={t.sidebar.addAccount}
+              progress={<>
               {refreshingAll && refreshProgress.total > 0 && (
                 <span className="refresh-progress" role="status" aria-live="polite">
                   {refreshProgress.done} / {refreshProgress.total}
@@ -1077,29 +1097,32 @@ function App() {
                     aria-label={locale_label("Обновление аккаунтов", "Refreshing accounts", resolvedLanguage)} />
                 </span>
               )}
-              {accountSearchQuery
-                ? <button type="button" className="icon-btn icon-btn--xs" onClick={() => setAccountSearchQuery("")}><X size={12} /></button>
-                : <kbd>/</kbd>
-              }
-            </div>
-            <div className="filters">
-              {STATUS_FILTERS.map((f) => (
-                <button key={f.id} type="button" className={"chip" + (statusFilter === f.id ? " is-active" : "")} onClick={() => setStatusFilter(f.id)}>
-                  {f.dot && <span className="chip-dot" style={{ background: f.dot }} />}
-                  {f.label}
-                </button>
-              ))}
-              <span style={{ flex: 1 }} />
-              <button type="button" className="icon-btn icon-btn--sm" disabled={refreshingAll}
-                title={locale_label("Обновить все", "Refresh all", resolvedLanguage)} onClick={() => void handleRefreshAll()}>
-                {refreshingAll ? <Loader2 size={14} className="spin" /> : <RefreshCcw size={14} />}
-              </button>
-              {!currentDraft && (
-                <button type="button" className="chip chip--add" onClick={() => setAddProvider(activeProvider)} title={t.sidebar.addAccount}>
-                  <Plus size={12} /> {locale_label("аккаунт", "account", resolvedLanguage)}
+              </>}>
+              {activeProvider === "codex" && isTauriRuntime() && (
+                <button type="button" className="icon-btn icon-btn--sm bulk-warm"
+                  disabled={!quota.queue.length && (refreshingAll || !!quota.pending)}
+                  title={quota.queue.length ? locale_label("Остановить очередь", "Stop queue", resolvedLanguage) : locale_label("Прогреть все один раз", "Warm up all once", resolvedLanguage)}
+                  onClick={() => quota.queue.length ? quota.cancel() : setBatch(quota.candidates)}>
+                  {quota.queue.length ? <><X size={12}/>{quota.queue.length}</> : <Flame size={15}/>}
                 </button>
               )}
-            </div>
+            </AccountToolbar>
+            {batch && <ModalDialog label={locale_label("Разовый прогрев", "One-time warm-up", resolvedLanguage)} onClose={() => setBatch(null)}>
+              <div className="config-header"><h2>{locale_label("Прогреть все", "Warm up all", resolvedLanguage)} · {batch.length}</h2></div>
+              <div className="config-body quota-confirm">
+                <p>{batch[0] ? locale_label("Только профили Codex с полным лимитом без отсчёта. По одному короткому запросу модели с расходом лимита. Автопрогрев останется без изменений.", "Only idle Codex profiles at 100%. One short model request per profile uses quota. Auto warm-up stays unchanged.", resolvedLanguage) : locale_label("Нет подходящих профилей. Уже запущенные таймеры и недавние прогревы пропускаются.", "No eligible profiles. Running timers and recent warm-ups are skipped.", resolvedLanguage)}</p>
+                {quota.pause > Date.now() && <p>{locale_label("Пауза до ", "Paused until ", resolvedLanguage)}{new Date(quota.pause).toLocaleTimeString()}</p>}
+                <div className="modal-footer">
+                  <button autoFocus className="btn btn--ghost btn--md" onClick={() => setBatch(null)}>{locale_label("Закрыть","Close",resolvedLanguage)}</button>
+                  {batch[0] && <button className="btn btn--primary btn--md" onClick={() => { quota.once(batch); setBatch(null); }}>{locale_label("Прогреть один раз", "Warm up once", resolvedLanguage)}</button>}
+                </div>
+              </div>
+            </ModalDialog>}
+            {activeProvider === "claude" && claudeDetected && !currentDraft && (
+              <button type="button" className="account-draft" onClick={() => {setClaudeUnknownToast(false);setAddProvider("claude");}}>
+                <Plus size={15}/>{locale_label("Добавить текущий аккаунт Claude", "Add current Claude account", resolvedLanguage)}
+              </button>
+            )}
             {currentDraft && (
               <button type="button" className="account-draft" onClick={() => setAddProvider(activeProvider)}>
                 <FilePenLine size={16} />
@@ -1149,6 +1172,8 @@ function App() {
             ) : (
               sortedListAccounts.map((account) => (
                 <AccountListRow
+                  warm={quota.marked(account)}
+                  checking={quota.checking.has(account.id)}
                   key={account.id}
                   account={account}
                   selected={effectiveSelectedAccount?.id === account.id}
@@ -1172,6 +1197,7 @@ function App() {
         <div className="col-detail">
           {effectiveSelectedAccount ? (
             <AccountDetailPanel
+              quota={quota}
               key={effectiveSelectedAccount.id}
               account={effectiveSelectedAccount}
               look={accountLooks[effectiveSelectedAccount.id]}
@@ -1322,7 +1348,7 @@ function App() {
         onDraftChange={provider === "codex" ? setCodexDraft : setClaudeDraft}
         onImportFile={importFromFile}
         onImportClaudeFile={importClaudeFromFile}
-        onAddClaudeFromSession={addClaudeFromActiveSession}
+        onAddClaudeFromSession={async name => { const added = await addClaudeFromActiveSession(name); setClaudeDetected(false); setClaudeUnknownToast(false); return added; }}
         onClearClaudeSession={clearClaudeActiveSession}
         onStartOAuth={startManualOAuth}
         onOAuthFinished={finishManualOAuth}
@@ -1346,7 +1372,7 @@ function App() {
         onClose={() => setReauthAccount(null)}
         onImportFile={importFromFile}
         onImportClaudeFile={importClaudeFromFile}
-        onAddClaudeFromSession={addClaudeFromActiveSession}
+        onAddClaudeFromSession={async name => { const added = await addClaudeFromActiveSession(name); setClaudeDetected(false); setClaudeUnknownToast(false); return added; }}
         onClearClaudeSession={clearClaudeActiveSession}
         onStartOAuth={startManualOAuth}
         onOAuthFinished={finishManualOAuth}

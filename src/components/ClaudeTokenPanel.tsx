@@ -1,4 +1,6 @@
-import { LookButton, ProfileMark, lookStyle } from "./AccountLookPicker";
+import { ClientProfiles, type ClientProfile } from "./ClientProfiles";
+import { AccountRow } from "./AccountLayout";
+import { LookButton, lookStyle } from "./AccountLookPicker";
 import type { AccountLook } from "../lib/accountLooks";
 import { ActionDialog, ModalDialog, type DialogAction } from "./ModalDialog";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -18,6 +20,8 @@ function daysUntil(iso: string): number {
 }
 
 interface Props {
+  clients: ClientProfile[];
+  reloadClients: () => Promise<ClientProfile[]>;
   looks: Record<string, AccountLook>;
   onLookChange: (id: string, look: AccountLook) => void;
   language: Lang;
@@ -26,7 +30,7 @@ interface Props {
   onTokensChange?: (tokens: ClaudeTokenAccountInfo[]) => void;
 }
 
-export function ClaudeTokenPanel({ looks, onLookChange, language, backupRevision, onTokensChange }: Props) {
+export function ClaudeTokenPanel({ clients, reloadClients, looks, onLookChange, language, backupRevision, onTokensChange }: Props) {
   const lang = language;
   const [accounts, setAccounts] = useState<ClaudeTokenAccountInfo[]>([]);
   const [loading, setLoading] = useState(true);
@@ -105,78 +109,50 @@ export function ClaudeTokenPanel({ looks, onLookChange, language, backupRevision
   }, []);
 
   const search = query.trim().toLocaleLowerCase();
+  const filtered = clients.filter(p=>[p.name,p.provider,p.model].join(" ").toLowerCase().includes(search));
   const shown = accounts.filter(({ name, plan_label }) =>
-    [name, plan_label].some((value) => value?.toLocaleLowerCase().includes(search))
+    [name, plan_label, "Claude"].some((value) => value?.toLocaleLowerCase().includes(search))
   );
-  const current = shown.find(({ id }) => id === selectedId)
-    ?? shown.find(({ is_active }) => is_active) ?? shown[0];
-  const formatExpiry = (value: string) => new Date(value).toLocaleDateString(lang === "ru" ? "ru-RU" : "en-GB");
-  const addLabel = L(lang, "Добавить токен", "Add token");
+  const currentProfile = filtered.find(p=>p.id===selectedId)
+    ?? (!shown.some(a=>a.id===selectedId) && !shown.some(a=>a.is_active) ? filtered[0] : undefined);
+  const current = currentProfile ? undefined : shown.find(({id})=>id===selectedId)
+    ?? shown.find(({is_active})=>is_active) ?? shown[0];
+  const [adding,setAdding]=useState(false);
+  const ru=lang==="ru";
+  const formatExpiry = (value: string) => !value || !Number.isFinite(Date.parse(value)) ? "—" : new Date(value).toLocaleDateString(lang === "ru" ? "ru-RU" : "en-GB");
+  const addLabel = L(lang, "Добавить токен Claude", "Add Claude token");
 
   return (
     <div className="workbench">
       <div className="col-list">
         <div className="list-head">
-          <label className="search">
-            <Search size={14} />
-            <input
-              value={query} onChange={(event) => setQuery(event.target.value)}
-              placeholder={L(lang, "Поиск токенов…", "Search tokens…")}
-              aria-label={L(lang, "Поиск токенов", "Search tokens")}
-            />
-          </label>
-          <div className="filters cli-list-actions">
-            <button type="button" className="btn btn--ghost btn--sm" onClick={() => setShowCreate(true)}>
-              <KeyRound size={14} /> {L(lang, "Создать", "Create")}
-            </button>
-            <button type="button" className="btn btn--primary btn--sm" onClick={() => { setError(null); setShowAdd(true); }}>
-              <Plus size={14} /> {addLabel}
-            </button>
+          <div className="list-tools">
+            <label className="search"><Search size={14}/>
+              <input value={query} onChange={event=>setQuery(event.target.value)}
+                placeholder={L(lang,"Название, сервис или модель","Name, service or model")} aria-label={L(lang,"Поиск ключей","Search keys")}/>
+              {query && <button className="icon-btn icon-btn--xs" type="button" onClick={()=>setQuery("")}><X size={12}/></button>}
+            </label>
+            <button type="button" className="chip chip--add" onClick={()=>setAdding(true)}><Plus size={14}/>{L(lang,"Ключ","Key")}</button>
           </div>
         </div>
-
         <div className="acc-list">
-          {loading && <div className="token-empty"><Loader2 size={18} className="spin" /></div>}
-          {!loading && !shown.length && (
-            <p className="token-empty">{search
-              ? L(lang, "Токены не найдены", "No matching tokens")
-              : L(lang, "Нет токенов Claude CLI", "No Claude CLI tokens")}</p>
-          )}
-          {shown.map((account) => {
-            const days = daysUntil(account.expires_at);
-            return (
-              <button
-                type="button" key={account.id} aria-pressed={current?.id === account.id}
-                className={`acc-row${current?.id === account.id ? " is-selected" : ""}${account.is_active ? " is-active-acc" : ""}`}
-                data-tinted={looks[account.id]?.color ? "" : undefined} style={lookStyle(looks[account.id])}
-                onClick={() => setSelectedId(account.id)}
-                onKeyDown={(event) => {
-                  if (!["ArrowDown", "ArrowUp"].includes(event.key)) return;
-                  const row = event.currentTarget;
-                  const next = event.key === "ArrowDown" ? row.nextElementSibling : row.previousElementSibling;
-                  if (!(next instanceof HTMLButtonElement)) return;
-                  event.preventDefault();
-                  next.focus();
-                  next.click();
-                }}
-              >
-                <ProfileMark look={looks[account.id]} />
-                <span className="acc-main">
-                  <span className="acc-name">{account.is_active && "✓ "}{account.name}</span>
-                  <span className="acc-sub">{account.plan_label || account.token_masked}</span>
-                </span>
-                <span className="acc-right">
-                  {days < 0
-                    ? <span className="acc-fault">{L(lang, "Истёк", "Expired")}</span>
-                    : <span className="acc-win-r" title={formatExpiry(account.expires_at)}>{days} {L(lang, "дн", "d")}</span>}
-                </span>
-              </button>
-            );
-          })}
+          {loading && <div className="token-empty"><Loader2 size={18} className="spin"/></div>}
+          {!loading && !shown.length && !filtered.length && <p className="token-empty">
+            {search ? L(lang,"Нет совпадений","No matches") : L(lang,"Добавьте ключ API, токен Claude или локальную модель.","Add an API key, Claude token or local model.")}</p>}
+          {filtered.map(p=><AccountRow key={p.id} title={p.name} subtitle={[p.provider,p.model].filter(Boolean).join(" · ")}
+            selected={currentProfile?.id===p.id} active={false} ru={ru} onClick={()=>setSelectedId(p.id)}>
+            <span className="acc-sub">{p.hasKey?"API":p.provider==="Local"?"Local":p.provider}</span>
+          </AccountRow>)}
+          {shown.map(account=><AccountRow key={account.id} title={account.name} subtitle={"Claude · "+(account.plan_label||account.token_masked)}
+            selected={current?.id===account.id} active={account.is_active} ru={ru} look={looks[account.id]} onClick={()=>setSelectedId(account.id)}>
+              <span className="acc-win-r" title={formatExpiry(account.expires_at)}>{!account.expires_at || !Number.isFinite(daysUntil(account.expires_at)) ? "—" : daysUntil(account.expires_at)<0 ? L(lang,"Истёк","Expired") : daysUntil(account.expires_at)+L(lang," дн"," d")}</span>
+          </AccountRow>)}
         </div>
       </div>
-
       <div className="col-detail">
+        <ClientProfiles current={currentProfile} ru={ru} adding={adding} onClose={()=>setAdding(false)}
+          onClaude={create=>{ setAdding(false); setError(null); if(create)setShowCreate(true);else setShowAdd(true); }}
+          reload={async()=>{setQuery(""); const next=await reloadClients(); setSelectedId(next[0]?.id??null);}}/>
         {error && !showAdd && !showCreate && (
           <div className="inline-alert is-danger cli-error" role="alert">
             <AlertTriangle size={16} /><span>{error}</span>
@@ -190,7 +166,7 @@ export function ClaudeTokenPanel({ looks, onLookChange, language, backupRevision
               <div className="dhead">
                 <LookButton key={current.id} look={looks[current.id]} ru={lang === "ru"} onChange={next => onLookChange(current.id, next)} />
                 <div className="dhead-main">
-                  <div className="dhead-eyebrow">{current.is_active ? L(lang, "Активный токен", "Active token") : "Claude CLI"}</div>
+                  <div className="dhead-eyebrow">{current.is_active ? L(lang, "Активный токен", "Active token") : "Claude · token"}</div>
                   <h2 className="dhead-name cli-token-name">{current.name}</h2>
                   <div className="dhead-email"><KeyRound size={14} /><span>{current.token_masked}</span></div>
                 </div>
@@ -222,8 +198,13 @@ export function ClaudeTokenPanel({ looks, onLookChange, language, backupRevision
               </div>
             </section>
           </div>
-        ) : (
-          <div className="detail-empty"><KeyRound size={22} aria-hidden="true" /></div>
+        ) : !currentProfile && !loading && (
+          <div className="detail"><section className="dcard"><div className="dcard-bar"/><div className="dhead">
+            <KeyRound size={25}/><div className="dhead-main">
+              <div className="dhead-name">{L(lang,"Ключи","Keys")}</div>
+              <p className="token-hint">{L(lang,"API, Claude и локальные модели в одном списке.","API keys, Claude tokens and local models in one list.")}</p>
+              <button className="btn btn--primary btn--md" onClick={()=>setAdding(true)}><Plus size={14}/>{L(lang,"Добавить ключ","Add key")}</button>
+            </div></div></section></div>
         )}
       </div>
 

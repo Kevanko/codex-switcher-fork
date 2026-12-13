@@ -1,9 +1,10 @@
+import { AccountCard } from "./AccountLayout";
+import { warmWindow } from "../lib/usageModel";
 import { type AccountWithUsage, type MailCode } from "../types";
 import {
   useState,
   useEffect,
   useRef,
-  type CSSProperties,
 } from "react";
 import {
   PencilLine,
@@ -26,7 +27,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { invokeBackend, isTauriRuntime } from "../lib/platform";
-import { type AccountLook, colorHex } from "../lib/accountLooks";
+import { type AccountLook } from "../lib/accountLooks";
 import { type Locale, type AppText, locale_label } from "../i18n";
 import {
   getRemainingPercent,
@@ -38,6 +39,7 @@ import {
   getActiveResetItems,
   formatAuthTokenCountdown,
   resetColor,
+  WarmMark,
   getMeterTone,
   PlanMark,
   isRateLimitedUsage,
@@ -48,7 +50,9 @@ import {
   formatLastUsed,
 } from "../lib/accountPresentation";
 import { isAccountDead, getAccountFault, hasRecoverableAuthError } from "../lib/usageModel";
-import { LookButton } from "./AccountLookPicker";
+import { ModalDialog } from "./ModalDialog";
+import type { useQuotaActions } from "../hooks/useQuotaActions";
+import { Flame } from "lucide-react";
 import { useAccountClock } from "../hooks/useAccountClock";
 
 
@@ -113,16 +117,16 @@ function MailRow({ account, locale, onSave, onFetch }: {
 
   return (
     <>
-      <div className="meta-row">
+      <div className="meta-row signin-heading">
         <span className="meta-key">{ru ? "Данные для входа" : "Sign-in details"}</span>
         <span className="meta-val mail-val">
           <button type="button" className="btn btn--ghost btn--sm" aria-expanded={editing}
             disabled={busy} onClick={() => { setEditing(!editing); setFields({}); }}>
-            <PencilLine size={12} /> {ru ? "Редактировать" : "Edit"}
+            <PencilLine size={12} /> {editing ? (ru ? "Закрыть" : "Close") : (ru ? "Изменить" : "Edit")}
           </button>
           {account.mail_address && (
             <button type="button" className="btn btn--ghost btn--sm" disabled={busy} onClick={() => void getCode()}>
-              <Mail size={12} /> {ru ? "Получить код" : "Get code"}
+              <Mail size={12} /> {ru ? "Код из почты" : "Get code"}
             </button>
           )}
         </span>
@@ -134,20 +138,20 @@ function MailRow({ account, locale, onSave, onFetch }: {
             <div className="setting-hint">{ru ? "Ящик для кодов" : "Code mailbox"} · {account.mail_address}</div>
           )}
           {inputs.map(({ key, saved, label }) => (
-            <div key={key}>
+            <div key={key} className="signin-field">
               <label>
                 {label}
                 <input className="ui-input" type="password" autoComplete="new-password" spellCheck={false}
-                  value={fields[key] ?? ""} placeholder={saved && fields[key] === undefined ? "••••••••" : undefined}
+                  value={fields[key] ?? ""} placeholder={fields[key] === "" ? (ru ? "Будет удалено" : "Will be removed") : saved ? "••••••••" : (ru ? "Не задано" : "Not set")}
                   onChange={(event) => {
                     const value = event.target.value;
                     setFields((previous) => ({ ...previous, [key]: value || undefined }));
                   }} />
               </label>
               {saved && (
-                <button type="button" className="btn btn--ghost btn--sm"
+                <button type="button" className="signin-remove" aria-pressed={fields[key] === ""} title={ru ? "Убрать при сохранении" : "Remove on save"} aria-label={label + (ru ? " · удалить" : " · remove")}
                   onClick={() => setFields((previous) => ({ ...previous, [key]: previous[key] === "" ? undefined : "" }))}>
-                  {fields[key] === "" ? (ru ? "Отменить удаление" : "Undo removal") : (ru ? "Убрать при сохранении" : "Remove on save")}
+                  {fields[key] === "" ? (ru ? "Вернуть" : "Undo") : <Trash2 size={13} />}
                 </button>
               )}
             </div>
@@ -278,6 +282,7 @@ export function AccountDetailPanel({
   switching,
   onSwitch,
   onRefresh,
+  quota,
   onDelete,
   onRename,
   onReauthorize,
@@ -303,6 +308,7 @@ export function AccountDetailPanel({
   switching: boolean;
   onSwitch: () => void;
   onRefresh: () => void | Promise<void>;
+  quota: ReturnType<typeof useQuotaActions>;
   onDelete: () => void;
   onRename: (newName: string) => Promise<void>;
   onReauthorize?: () => void;
@@ -321,6 +327,13 @@ export function AccountDetailPanel({
   useAccountClock();
   const [editingName, setEditingName] = useState(false);
   const [nameDraft, setNameDraft] = useState(account.name);
+  const [dialog, setDialog] = useState<"warm" | "reset" | null>(null);
+  const ru = locale === "ru";
+  const warm = quota.enabled(account.id);
+  const available = account.usage?.reset_credits ?? 0;
+  const quotaBusy = !!quota.pending || switching || !!account.usageLoading;
+  const eligible = account.usage?.reset_credits_applicable;
+  const canReset = account.is_active && available > 0 && eligible !== 0 && !account.usageWarning;
   const [isRefreshing, setIsRefreshing] = useState(false);
   const nameInputRef = useRef<HTMLInputElement>(null);
   // Set when Escape is pressed so the resulting blur cancels instead of saving.
@@ -400,23 +413,11 @@ export function AccountDetailPanel({
   const orgValue = account.claude_organization_uuid;
 
   return (
-    <div className="detail">
-      <div
-        className={"dcard" + (dead && !signInNeeded ? " is-dead" : "") + (fault === "deactivated" ? " is-deactivated" : "") + (signInNeeded ? " is-signin-needed" : "")}
-        data-tinted={!signInNeeded && colorHex(look?.color) ? "" : undefined}
-        style={colorHex(look?.color) ? ({ "--tint": colorHex(look?.color) } as CSSProperties) : undefined}
-      >
-        <div className="dcard-bar" />
-
-        <div className="dhead">
-          <LookButton look={look} ru={locale === "ru"} onChange={onLookChange} />
-          <div className="dhead-main">
-            <div className="dhead-eyebrow">
-              {account.is_active
-                ? <><Check size={12} /> {t.account.currentAccount}</>
-                : account.provider === "codex" ? "Codex" : "Claude"}
-            </div>
-            <div className="dhead-name">
+    <>
+      <AccountCard active={account.is_active} provider={isCodex ? "Codex" : "Claude"} ru={ru}
+        look={look} onLookChange={onLookChange} muted={signInNeeded}
+        className={[dead && !signInNeeded && "is-dead", fault === "deactivated" && "is-deactivated", signInNeeded && "is-signin-needed"].filter(Boolean).join(" ")}
+        name={<>
               {editingName ? (
                 <input
                   ref={nameInputRef}
@@ -442,10 +443,8 @@ export function AccountDetailPanel({
                   </button>
                 </span>
               )}
-            </div>
-
-            {account.email && (
-              <div className="dhead-email">
+        </>}
+        subtitle={account.email && <>
                 <UserRound size={13} />
                 <span>{maskEmail(account.email)}</span>
                 <button type="button" className="icon-btn icon-btn--xs" title={t.account.copyEmail} onClick={onCopyEmail}>
@@ -454,10 +453,8 @@ export function AccountDetailPanel({
                 <button type="button" className="icon-btn icon-btn--xs" title={masked ? locale_label("Показать", "Show", locale) : locale_label("Скрыть", "Hide", locale)} onClick={onToggleMask}>
                   {masked ? <Eye size={12} /> : <EyeOff size={12} />}
                 </button>
-              </div>
-            )}
-
-            <div className="dhead-tags">
+        </>}
+        tags={<>
               {/* The plan badge wears its own metal, not the app accent — the
                   accent is reserved for "this is the account in use". */}
               <span
@@ -487,10 +484,8 @@ export function AccountDetailPanel({
                   <KeyRound size={11} /> {tokenExpiry.label}
                 </span>
               )}
-            </div>
-          </div>
-
-          <div className="dhead-actions">
+        </>}
+        actions={<>
             {!account.is_active && (
                 <button type="button" className={"btn btn--md " + (signInNeeded ? "btn--ghost" : "btn--primary")} onClick={onSwitch} disabled={switching}>
                   {switching ? <Loader2 size={15} className="spin" /> : <Zap size={15} />}
@@ -502,9 +497,8 @@ export function AccountDetailPanel({
                 {locale_label("перезапустите Claude Code после смены", "restart Claude Code after switch", locale)}
               </span>
             )}
-          </div>
-        </div>
-
+        </>}
+        banners={<>
         {/* Banners */}
         {faultText && !isRateLimitedUsage(account) && (
           <div className={"banner banner--" + (dead ? "bad" : "warn")} title={account.usage?.error ?? undefined}>
@@ -555,104 +549,8 @@ export function AccountDetailPanel({
             </div>
           </div>
         )}
-
-        {/* Body */}
-        <div className="dbody">
-          <div className="dbody-col">
-            {!signInNeeded && <>
-            <div className="sec-label">
-              <span className="sec-label-txt">
-                <span className="sec-label-mark">//</span>
-                {account.usage?.from_cache && account.cached_usage_updated_at
-                  ? locale_label("Лимиты на ", "Limits as of ", locale) +
-                    new Date(account.cached_usage_updated_at).toLocaleDateString(locale === "ru" ? "ru-RU" : "en-GB")
-                  : locale_label("Лимиты использования", "Usage limits", locale)}
-              </span>
-              <span className="sec-label-rule" />
-            </div>
-            <div className="limit-block">
-              {resetItems.length > 0 ? resetItems.map((item) => (
-                <div key={item.key} className="limit-item">
-                  <div className="limit-top">
-                    <span className="limit-label">{item.label}</span>
-                    <span className="limit-pct">
-                      {item.remaining !== null ? `${Math.round(item.remaining)}%` : "—"}
-                      <span className="limit-pct-sub">{locale_label("осталось", "left", locale)}</span>
-                    </span>
-                  </div>
-                  <span className="meter" style={{ height: 6 }}>
-                    {/* Fill = remaining (drains as used), matching the % label and the list-row meter. */}
-                    {item.remaining !== null && <span
-                      className={"meter-fill meter-fill--" + getMeterTone(item.remaining)}
-                      style={{ width: Math.min(100, Math.max(2, item.remaining)) + "%" }}
-                    />}
-                  </span>
-                  {remaining !== null && remaining <= 0 && (item.remaining ?? 0) > 0 && (
-                    <div className="limit-blocked">{locale_label("Недоступно: другой лимит исчерпан", "Unavailable: another limit is used up", locale)}</div>
-                  )}
-                  {item.elapsed !== null && (
-                    <span className="reset-line reset-line--lg" title={locale_label("время до сброса", "time until reset", locale)}>
-                      <i style={{ width: Math.max(2, item.elapsed) + "%" }} />
-                    </span>
-                  )}
-                  {item.resetsAt && (
-                    <div className="limit-eta" style={{ color: resetColor(item.remaining) }}>
-                      <Clock size={12} /> {locale_label("сброс через", "resets in", locale)} {formatResetCountdown(item.resetsAt, locale)}
-                      <span className="limit-eta-at">· {formatResetAt(item.resetsAt, locale)}</span>
-                    </div>
-                  )}
-                </div>
-              )) : (
-                <div style={{ color: "var(--text-3)", fontFamily: "var(--mono)", fontSize: "calc(12px * var(--fz, 1))" }}>
-                  {t.account.waitingUsage}
-                </div>
-              )}
-            </div>
-            </>}
-            <div className="meta">
-              {isCodex && (
-                <div className="meta-row">
-                  <span className="meta-key">
-                    {subscriptionEnded
-                      ? locale_label("Закончилась", "Ended", locale)
-                      : locale_label("Продление", "Renews", locale)}
-                  </span>
-                  <span className="meta-val" style={subscriptionEnded ? { color: "var(--text-3)" } : undefined}>
-                    {formatSubscriptionRenewal(account.subscription_expires_at, locale)}
-                  </span>
-                </div>
-              )}
-              {isCodex && (
-                <MailRow key={account.id} account={account} locale={locale} onSave={onSaveSignIn} onFetch={onFetchCode} />
-              )}
-              {isCodex && (
-                <TotpRow key={`totp-${account.id}`} account={account} locale={locale} />
-              )}
-              {isCodex && !signInNeeded && (account.usage?.reset_credits ?? 0) > 0 && (
-                <div className="meta-row">
-                  <span className="meta-key">{locale_label("Сбросы лимита", "Limit resets", locale)}</span>
-                  <span className="meta-val" style={{ display: "inline-flex", alignItems: "center", gap: 5, ...((account.usage?.reset_credits_applicable ?? 0) > 0 ? { color: "var(--ok)" } : {}) }}>
-                    <RotateCcw size={12} />
-                    {locale_label(`доступно ${account.usage?.reset_credits}`, `${account.usage?.reset_credits} available`, locale)}
-                    {" · "}
-                    {(account.usage?.reset_credits_applicable ?? 0) > 0
-                      ? locale_label("можно применить сейчас", "usable now", locale)
-                      : locale_label("сейчас не нужен", "not needed now", locale)}
-                  </span>
-                </div>
-              )}
-              {isCodex && !signInNeeded && account.usage?.credits_balance && (
-                <div className="meta-row">
-                  <span className="meta-key">{locale_label("Кредиты", "Credits", locale)}</span>
-                  <span className="meta-val">
-                    {account.usage.unlimited_credits ? "∞" : account.usage.credits_balance}
-                  </span>
-                </div>
-              )}
-            </div>
-          </div>
-
-          <div className="dbody-col">
+        </>}
+        details={<>
             <div className="sec-label">
               <span className="sec-label-txt"><span className="sec-label-mark">//</span>{locale_label("Параметры", "Details", locale)}</span>
               <span className="sec-label-rule" />
@@ -680,12 +578,15 @@ export function AccountDetailPanel({
                 <span className="meta-key">{locale_label("Был активен", "Last used", locale)}</span>
                 <span className="meta-val">{formatLastUsed(account.last_used_at, locale)}</span>
               </div>
+              {isCodex && (
+                <MailRow key={account.id} account={account} locale={locale} onSave={onSaveSignIn} onFetch={onFetchCode} />
+              )}
+              {isCodex && (
+                <TotpRow key={`totp-${account.id}`} account={account} locale={locale} />
+              )}
             </div>
-          </div>
-        </div>
-
-        {/* Footer */}
-        <div className="dfoot">
+        </>}
+        footer={<>
           {/* Parked Codex accounts refresh too: a usage GET uses the stored access
               token and never rotates anything. Only parked Claude stays frozen. */}
           {!signInNeeded && (account.is_active || isCodex ? (
@@ -721,6 +622,15 @@ export function AccountDetailPanel({
               <Database size={14} /> {locale_label("Из кэша", "Cached", locale)}
             </button>
           ))}
+          {isTauriRuntime() && isCodex && account.auth_mode === "chat_g_p_t" &&
+            (warm || (!signInNeeded && !fault && !!warmWindow(account.usage))) && (
+            <button type="button" aria-pressed={warm} className="btn btn--ghost btn--md quota-warm"
+              disabled={quotaBusy && !warm}
+              title={ru ? "Автопрогрев этого аккаунта при полном лимите" : "Auto warm-up for this account when its quota is full"}
+              onClick={() => warm ? quota.toggle(account.id) : setDialog("warm")}>
+              <Flame size={14} /> {ru ? "Прогрев" : "Warm-up"} {warm && <Check size={12} />}
+            </button>
+          )}
           <span className="dfoot-spacer" />
           <button
             type="button"
@@ -737,8 +647,123 @@ export function AccountDetailPanel({
           <button type="button" className="icon-btn icon-btn--md" title={t.account.delete || "Удалить"} onClick={onDelete}>
             <Trash2 size={16} />
           </button>
-        </div>
-      </div>
-    </div>
+        </>}>
+            {!signInNeeded && <>
+            <div className="sec-label">
+              <span className="sec-label-txt">
+                <span className="sec-label-mark">//</span>
+                {account.usage?.from_cache && account.cached_usage_updated_at
+                  ? locale_label("Лимиты на ", "Limits as of ", locale) +
+                    new Date(account.cached_usage_updated_at).toLocaleDateString(locale === "ru" ? "ru-RU" : "en-GB")
+                  : locale_label("Лимиты использования", "Usage limits", locale)}
+              </span>
+              <span className="sec-label-rule" />
+            </div>
+            <div className="limit-block">
+              {resetItems.length > 0 ? resetItems.map((item) => (
+                <div key={item.key} className="limit-item">
+                  <div className="limit-top">
+                    <span className="limit-label">{item.label}
+                      {(quota.marked(account) || quota.checking.has(account.id)) && item.warmTarget && Math.round(item.remaining ?? 0) === 100 &&
+                        <WarmMark active={!!item.resetsAt} checking={quota.checking.has(account.id)} locale={locale} />}
+                    </span>
+                    <span className="limit-pct">
+                      {item.remaining !== null ? `${Math.round(item.remaining)}%` : "—"}
+                      <span className="limit-pct-sub">{locale_label("осталось", "left", locale)}</span>
+                    </span>
+                  </div>
+                  <span className="meter" style={{ height: 6 }}>
+                    {/* Fill = remaining (drains as used), matching the % label and the list-row meter. */}
+                    {item.remaining !== null && <span
+                      className={"meter-fill meter-fill--" + getMeterTone(item.remaining)}
+                      style={{ width: Math.min(100, Math.max(2, item.remaining)) + "%" }}
+                    />}
+                  </span>
+                  {remaining !== null && remaining <= 0 && (item.remaining ?? 0) > 0 && (
+                    <div className="limit-blocked">{locale_label("Недоступно: другой лимит исчерпан", "Unavailable: another limit is used up", locale)}</div>
+                  )}
+                  {item.elapsed !== null && (
+                    <span className="reset-line reset-line--lg" title={locale_label("время до сброса", "time until reset", locale)}>
+                      <i style={{ width: Math.max(2, item.elapsed) + "%" }} />
+                    </span>
+                  )}
+                  {item.idle && <div className="limit-eta"><Clock size={12} />
+                    {quota.checking.has(account.id)
+                      ? item.fullTime + (ru ? " · проверка" : " · checking")
+                      : item.fullTime + (ru ? " с первого запроса" : " from first request")}
+                  </div>}
+                  {item.resetsAt && (
+                    <div className="limit-eta" style={{ color: resetColor(item.remaining) }}>
+                      <Clock size={12} /> {locale_label("сброс через", "resets in", locale)} {formatResetCountdown(item.resetsAt, locale)}
+                      <span className="limit-eta-at">· {formatResetAt(item.resetsAt, locale)}</span>
+                    </div>
+                  )}
+                </div>
+              )) : (
+                <div style={{ color: "var(--text-3)", fontFamily: "var(--mono)", fontSize: "calc(12px * var(--fz, 1))" }}>
+                  {t.account.waitingUsage}
+                </div>
+              )}
+            </div>
+            </>}
+            <div className="meta">
+              {isCodex && (
+                <div className="meta-row">
+                  <span className="meta-key">
+                    {subscriptionEnded
+                      ? locale_label("Закончилась", "Ended", locale)
+                      : locale_label("Продление", "Renews", locale)}
+                  </span>
+                  <span className="meta-val" style={subscriptionEnded ? { color: "var(--text-3)" } : undefined}>
+                    {formatSubscriptionRenewal(account.subscription_expires_at, locale)}
+                  </span>
+                </div>
+              )}
+              {isCodex && !signInNeeded && account.usage?.reset_credits != null && (
+                <div className="meta-row">
+                  <span className="meta-key">{locale_label("Сбросы лимита", "Limit resets", locale)}</span>
+                  <button type="button" className="btn btn--ghost btn--sm" disabled={quotaBusy || !isTauriRuntime() || !available}
+                    onClick={() => setDialog("reset")}>
+                    <RotateCcw size={13} /> {available ? (ru ? "Сбросить" : "Use reset") : (ru ? "Нет сбросов" : "No resets")} · {available}
+                  </button>
+                </div>
+              )}
+              {isCodex && !signInNeeded && account.usage?.credits_balance && (
+                <div className="meta-row">
+                  <span className="meta-key">{locale_label("Кредиты", "Credits", locale)}</span>
+                  <span className="meta-val">
+                    {account.usage.unlimited_credits ? "∞" : account.usage.credits_balance}
+                  </span>
+                </div>
+              )}
+            </div>
+      </AccountCard>
+        {dialog && <ModalDialog label={dialog === "warm" ? (ru ? "Автопрогрев" : "Auto warm-up") : (ru ? "Сброс лимитов" : "Reset limits")} onClose={() => setDialog(null)}>
+          <div className="config-header"><h2>{dialog === "warm" ? (ru ? "Включить прогрев?" : "Enable warm-up?") : (ru ? "Сбросить лимиты?" : "Reset limits?")}</h2></div>
+          <div className="config-body quota-confirm">
+            <strong>{account.name}</strong>
+            {dialog === "warm" ? <p>{ru
+              ? "Когда лимит полный и отсчёт ещё не начался, Switcher отправит короткий запрос модели. Это расходует лимит. Работает и для неактивного профиля, пока открыт Switcher. Один запрос за период."
+              : "When the allowance is full and idle, Switcher sends a short model request. This uses quota, even on a parked profile. Runs at most once per window while Switcher is open."}</p>
+              : <>
+                <p>{ru ? "Будет использован один сохранённый сброс. Покупки не будет." : "Uses one saved reset. No purchase will be made."}</p>
+                <p>{ru ? "Лимиты по тарифу" : "Plan limits"} · {resetItems.map(item => item.label).join(" · ") || (ru ? "определяет Codex" : "determined by Codex")}</p>
+                {!canReset && <p role="status">{!account.is_active
+                  ? (ru ? "Сначала переключитесь на этот аккаунт." : "Switch to this account first.")
+                  : (ru ? "Сейчас сброс недоступен. Обновите лимиты." : "Reset unavailable. Refresh limits.")}</p>}
+              </>}
+            <div className="modal-footer">
+              <button type="button" autoFocus className="btn btn--ghost btn--md" onClick={() => setDialog(null)}>{ru ? "Отмена" : "Cancel"}</button>
+              <button type="button" className="btn btn--primary btn--md"
+                disabled={quotaBusy || !!fault || signInNeeded || (dialog === "reset" && !canReset)}
+                onClick={() => {
+                  setDialog(null);
+                  if (dialog === "warm") quota.toggle(account.id);
+                  else void quota.reset(account.id);
+                }}>{dialog === "warm" ? (ru ? "Включить" : "Enable") : (ru ? "Использовать 1 сброс" : "Use 1 reset")}</button>
+            </div>
+          </div>
+        </ModalDialog>}
+    </>
   );
 }

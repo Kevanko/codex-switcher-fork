@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 
 export function dismissAfterFade(element: HTMLElement | null, onClose: () => void) {
   if (!element || window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
@@ -17,15 +17,16 @@ export function dismissAfterFade(element: HTMLElement | null, onClose: () => voi
   }).catch(() => {});
 }
 
-export function ModalDialog({ label, onClose, children }: {
+export function ModalDialog({ label, onClose, children, account = false }: {
+  account?: boolean;
   label: string;
   onClose: () => void;
   children: ReactNode | ((dismiss: () => void) => ReactNode);
 }) {
   const ref = useRef<HTMLDialogElement>(null);
-  const dismiss = () => dismissAfterFade(ref.current, onClose);
+  const dismiss = () => account ? onClose() : dismissAfterFade(ref.current, onClose);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const dialog = ref.current;
     dialog?.showModal();
     return () => dialog?.close();
@@ -34,7 +35,7 @@ export function ModalDialog({ label, onClose, children }: {
   return (
     <dialog
       ref={ref}
-      className="config-panel"
+      className={account ? "config-panel add-account-panel" : "config-panel"}
       aria-label={label}
       onCancel={(event) => {
         event.preventDefault();

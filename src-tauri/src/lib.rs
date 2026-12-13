@@ -55,6 +55,10 @@ pub fn run() {
             // OAuth account isn't silently shadowed ("connectors disabled … takes
             // precedence"). Best-effort, off the UI thread.
             std::thread::spawn(|| {
+                #[cfg(windows)]
+                if commands::process::resume_interrupted_replay().is_err() {
+                    crate::applog::log("WARN","Pending local drafts could not be restored on startup");
+                }
                 if let Err(error) = auth::storage::migrate_local_sign_in_fields() {
                     crate::applog::log("WARN", &format!("Sign-in storage migration: {error:#}"));
                 }
@@ -120,6 +124,8 @@ pub fn run() {
             complete_reauth_login,
             cancel_login,
             // Usage
+            commands::quota::start_quota_window,
+            commands::quota::redeem_quota_reset,
             get_usage,
             refresh_account_metadata,
             refresh_all_accounts_usage, refresh_usage_stream,
@@ -135,6 +141,18 @@ pub fn run() {
             update_active_claude_account_from_file,
             clear_claude_active_session,
             // Anthropic-compatible gateway accounts (GLM via z.ai/OpenRouter)
+            commands::linked_accounts::list_linked_accounts,
+            commands::linked_accounts::native_opencode_limits,
+            commands::linked_accounts::set_account_link,
+            commands::linked_accounts::switch_opencode_login,
+            commands::zcode::has_zcode_login,
+            commands::profiles::list_cli_profiles,
+            commands::profiles::list_other_details,
+            commands::profiles::save_other_details,
+            commands::profiles::read_other_usage,
+            commands::profiles::save_cli_profile,
+            commands::profiles::delete_cli_profile,
+            commands::profiles::launch_cli_profile,
             list_gateway_accounts,
             add_gateway_account,
             rename_gateway_account,

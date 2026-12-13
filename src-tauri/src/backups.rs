@@ -81,19 +81,58 @@ pub(crate) fn snapshot_on_startup() -> Result<()> {
     })
 }
 
+// Compare recovery data only. Keep the actual snapshot complete, including
+// the last active profile, and never ignore changed credentials or unknown fields.
+fn recovery_data(store: &AccountsStore) -> Result<Value> {
+    let mut value = serde_json::to_value(store)?;
+    let root = value.as_object_mut().context("Invalid account store")?;
+    for key in ["active_account_id", "active_claude_account_id", "active_claude_token_id",
+                "active_gateway_id", "active_zcode_account_id"] {
+        root.remove(key);
+    }
+    for key in ["accounts", "claude_token_accounts", "gateway_accounts", "zcode_accounts", "linked_accounts_v1"] {
+        if let Some(rows) = root.get_mut(key).and_then(Value::as_array_mut) {
+            for row in rows.iter_mut().filter_map(Value::as_object_mut) {
+                match key {
+                    "accounts" => {
+                        row.remove("cached_usage");
+                        row.remove("cached_usage_updated_at");
+                        row.remove("last_used_at");
+                    }
+                    "zcode_accounts" => {
+                        row.remove("activated_at");
+                        row.remove("plan");
+                    }
+                    "linked_accounts_v1" => { row.remove("last_active"); }
+                    _ => { row.remove("last_used_at"); }
+                }
+            }
+        }
+    }
+    if let Some(details) = root.get_mut("other_usage_v1").and_then(Value::as_object_mut) {
+        for row in details.values_mut().filter_map(Value::as_object_mut) {
+            row.remove("checked");
+            row.remove("rows");
+            row.remove("lastWarm");
+        }
+    }
+    Ok(value)
+}
+
 pub(crate) fn checkpoint(store: &AccountsStore, reason: &str) -> Result<()> {
     let base = root()?;
-    let bytes = serde_json::to_vec_pretty(store)?;
-    if ids(&base)?.iter().any(|id| {
-        id.ends_with(&format!("-{reason}"))
-            && fs::read(base.join(id).join(ACCOUNTS))
-                .ok()
-                .and_then(|saved| crate::auth::credential_storage::decode(&saved).ok())
-                .and_then(|saved| serde_json::to_vec_pretty(&saved).ok())
-                .as_deref()
-                == Some(bytes.as_slice())
-    }) {
-        return Ok(());
+    let suffix = format!("-{reason}");
+    // Compare the newest snapshot only, so returning to an earlier password
+    // creates a new recovery point. Replace unreadable backups on the next save.
+    if let Some(id) = ids(&base)?.into_iter().find(|id| id.ends_with(&suffix)) {
+        if let Some(saved) = fs::read(base.join(id).join(ACCOUNTS))
+            .ok()
+            .and_then(|bytes| crate::auth::credential_storage::decode(&bytes).ok())
+        {
+            if recovery_data(&saved)? == recovery_data(store)? {
+                return Ok(());
+            }
+        }
     }
     snapshot(store, reason, None)?;
     Ok(())
@@ -387,6 +426,32 @@ mod tests {
             "auth_mode": "api_key", "auth_data": {"type": "api_key", "key": key},
             "created_at": "2026-11-12T00:00:00Z"
         })
+    }
+
+    // Background usage and profile switches must not crowd out credential history.
+    #[test]
+    fn automatic_backups_ignore_cache_but_preserve_binding_changes() -> Result<()> {
+        let _env = crate::TEST_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let fixture = tempfile::tempdir()?;
+        let _home = HomeGuard::set(fixture.path());
+        let mut store: AccountsStore = serde_json::from_value(json!({
+            "version": 2, "accounts": [account("fixture", "key")],
+            "active_account_id": "fixture",
+            "other_usage_v1": {"fixture": {"checked": 1, "keyId": "key"}}
+        }))?;
+        checkpoint(&store, "automatic")?;
+        store.active_account_id = None;
+        store.accounts[0].last_used_at = Some(chrono::Utc::now());
+        store.accounts[0].cached_usage_updated_at = Some(chrono::Utc::now());
+        store.extra["other_usage_v1"]["fixture"]["checked"] = json!(2);
+        checkpoint(&store, "automatic")?;
+        assert_eq!(ids(&root()?)?.len(), 1);
+        for (index, field) in SHARE_BINDINGS.iter().enumerate() {
+            store.accounts[0].extra.insert(field.to_string(), json!("fixture"));
+            checkpoint(&store, "automatic")?;
+            assert_eq!(ids(&root()?)?.len(), index + 2);
+        }
+        Ok(())
     }
 
     // Refuse to touch the live session until the backup can be read back.

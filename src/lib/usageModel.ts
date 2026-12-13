@@ -7,6 +7,7 @@ export interface VisibleLimitWindow {
   key: string;
   kind: LimitWindowKind;
   usedPercent: number | null;
+  idle?: boolean;
   windowMinutes: number | null;
   resetsAt: number | null;
 }
@@ -18,6 +19,34 @@ function hasPercent(value: number | null | undefined): value is number {
 export function getUsageRemaining(usedPercent: number | null | undefined): number | null {
   if (!hasPercent(usedPercent)) return null;
   return Math.max(0, 100 - usedPercent);
+}
+
+// The short window takes precedence. Some free profiles only expose a long window.
+export function warmWindow(u?: UsageInfo | null) {
+  if (!u) return;
+  const secondary = u.primary_used_percent == null;
+  const minutes = secondary ? u.secondary_window_minutes : u.primary_window_minutes;
+  if (!minutes || ![300, 10080, 43200].includes(minutes)) return;
+  return { minutes, secondary, used: secondary ? u.secondary_used_percent : u.primary_used_percent,
+    at: secondary ? u.secondary_resets_at : u.primary_resets_at };
+}
+
+export function confirmedDeadline(previous: AccountWithUsage, next: UsageInfo, now: number) {
+  const w = warmWindow(next), old = warmWindow(previous.usage);
+  if (!w?.at || w.at * 1000 <= now || next.error || next.from_cache || next.rate_limited ||
+      old?.minutes !== w.minutes || old.at !== w.at || previous.usage?.error ||
+      previous.usage?.from_cache || previous.usage?.rate_limited || previous.last_sign_in_issue) return;
+  const elapsed = now - Date.parse(previous.cached_usage_updated_at ?? "");
+  return previous.confirmedWindowReset === w.at || elapsed >= 4000 ? w.at : undefined;
+}
+
+export function isIdleWindow(account: AccountWithUsage): boolean {
+  const u = account.usage, w = warmWindow(u);
+  if (account.provider !== "codex" || account.auth_mode !== "chat_g_p_t" ||
+      account.last_sign_in_issue || account.deactivated || !u || u.error || u.from_cache ||
+      u.rate_limited || !w || w.used !== 0 || !w.at || account.confirmedWindowReset === w.at) return false;
+  const fetched = Date.parse(account.cached_usage_updated_at ?? "") / 1000;
+  return Math.abs(w.at - fetched - w.minutes * 60) <= 30;
 }
 
 export function getVisibleLimitWindows(account: AccountWithUsage): VisibleLimitWindow[] {
@@ -34,7 +63,8 @@ export function getVisibleLimitWindows(account: AccountWithUsage): VisibleLimitW
       kind: "primary",
       usedPercent: usage.primary_used_percent,
       windowMinutes: usage.primary_window_minutes,
-      resetsAt: usage.primary_resets_at,
+      idle: isIdleWindow(account),
+      resetsAt: isIdleWindow(account) ? null : usage.primary_resets_at,
     });
   }
 
@@ -56,6 +86,11 @@ export function getVisibleLimitWindows(account: AccountWithUsage): VisibleLimitW
     });
   }
 
+  if (isIdleWindow(account)) {
+    const target = windows.find(w => w.key === (warmWindow(usage)?.secondary ? "weekly" : "weekly-primary"));
+    if (target) { target.idle = true; target.resetsAt = null; }
+  }
+
   // A passed reset is not proof of available quota.
   const nowSec = Date.now() / 1000;
   // Keep the observed window label until a fresh response replaces the snapshot.
@@ -73,7 +108,7 @@ export function nextQuotaRefreshAt(account: AccountWithUsage, lastAttempt: numbe
       !u || u.error || u.from_cache) return Infinity;
   let next = Infinity;
   for (const reset of [u.primary_resets_at, u.secondary_resets_at]) {
-    if (!reset || reset <= 0) continue;
+    if (!reset || reset <= 0 || (isIdleWindow(account) && reset === warmWindow(u)?.at)) continue;
     const due = reset * 1000 + 2000;
     if (due > lastAttempt) next = Math.min(next, due);
   }

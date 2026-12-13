@@ -722,6 +722,23 @@ fn claude_window_reset_at(window: &ClaudeUsageWindow) -> Option<i64> {
     }
 }
 
+// Start one rolling window without refreshing a parked account or trying another
+// model after an ambiguous response. HTTP 200 alone does not imply SSE success.
+pub(crate) async fn start_idle_window(account: &StoredAccount) -> Result<()> {
+    let (token, workspace) = extract_chatgpt_auth(account)?;
+    let model = warmup_model_candidates().into_iter().next().context("No model")?;
+    let response = send_chatgpt_warmup_request(token, workspace, &model, true).await?;
+    if handle_rate_limited_response(&account.id, &response).is_some() {
+        anyhow::bail!("Warm-up rate limited");
+    }
+    anyhow::ensure!(response.status().is_success(), "Warm-up refused");
+    let body = response.text().await?;
+    anyhow::ensure!(body.lines().filter_map(|s| s.strip_prefix("data:"))
+        .filter_map(|s| serde_json::from_str::<Value>(s).ok())
+        .any(|v| v["type"] == "response.completed"), "No completed response");
+    Ok(())
+}
+
 async fn warmup_with_chatgpt_auth(account: &StoredAccount) -> Result<()> {
     let fresh_account = ensure_chatgpt_tokens_fresh(account).await?;
     let (access_token, chatgpt_account_id) = extract_chatgpt_auth(&fresh_account)?;
@@ -843,7 +860,7 @@ fn build_warmup_payload(model: &str, stream: bool, include_max_output_tokens: bo
                 "content": [
                     {
                         "type": "input_text",
-                        "text": "Hi"
+                        "text": "Reply only with OK."
                     }
                 ]
             }

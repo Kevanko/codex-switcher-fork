@@ -9,6 +9,9 @@ pub mod oauth;
 pub mod process;
 pub mod tray;
 pub mod usage;
+pub mod quota;
+pub mod profiles;
+pub mod linked_accounts;
 pub mod zcode;
 
 pub(crate) async fn run_blocking<T: Send + 'static>(

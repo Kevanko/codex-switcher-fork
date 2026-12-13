@@ -1,26 +1,41 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent } from "react";
-import { ActionDialog, type DialogAction } from "./ModalDialog";
+import { useProviderUsage, type NativeLimit } from "../hooks/useProviderUsage";
+import type { ClientProfile } from "./ClientProfiles";
+import { AccountCard, AccountRow, AccountToolbar } from "./AccountLayout";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { ModalDialog, ActionDialog, type DialogAction } from "./ModalDialog";
 import {
   Boxes,
-  Search,
   Check,
   Clock,
   Coins,
   Crown,
-  FolderInput,
+  Minus,
   Loader2,
   PencilLine,
   Plus,
   RefreshCcw,
   Trash2,
-  Upload,
+
   X,
   Zap,
 } from "lucide-react";
-import { invokeBackend, pickZcodeCredentialsFile } from "../lib/platform";
-import { colorHex, type AccountLook } from "../lib/accountLooks";
-import { LookButton, ProfileMark, LookPicker } from "./AccountLookPicker";
-import type { ZcodeAccountInfo, ZcodeEntitlement, ZcodePlanInfo } from "../types";
+import { invokeBackend, isTauriRuntime } from "../lib/platform";
+import { type AccountLook } from "../lib/accountLooks";
+import { LookPicker } from "./AccountLookPicker";
+import type { ZcodeAccountInfo, ZcodeEntitlement } from "../types";
+
+const LIVE_ZCODE = "zcode:current";
+type LinkedLogin = { email?:string; native?:NativeLimit[]; id: string; integration: string; name: string; saved: boolean;
+  available: boolean; is_active: boolean; last_active: number | null };
+type OtherRow = ZcodeAccountInfo & { link?: LinkedLogin };
+function clientName(a: LinkedLogin) {
+  if (!a.id.startsWith("oc:")) return a.integration;
+  return a.integration.toLowerCase() === "opencode" ? "OpenCode" : "OpenCode · " + a.integration;
+}
+function loginLabel(a: LinkedLogin) {
+  const title = clientName(a);
+  return a.name.toLowerCase() === a.integration.toLowerCase() ? title : title + " · " + a.name;
+}
 
 const ru_en = (ru: boolean, r: string, e: string) => (ru ? r : e);
 
@@ -84,26 +99,20 @@ function ZcodeMark({ entitlement, size = 13 }: { entitlement: ZcodeEntitlement |
   );
 }
 
-/** Tokens left across every entitlement on the snapshot. */
-function totalRemaining(plan: ZcodePlanInfo | null | undefined): number | null {
-  if (!plan?.balances?.length) return null;
-  return plan.balances.reduce((sum, b) => sum + (b.remaining_units ?? 0), 0);
-}
-
-/**
- * Z.ai / ZCode sign-in snapshots, laid out exactly like the Codex and Claude
- * account tabs: searchless account list on the left, detail card on the right,
- * same `.workbench` / `.acc-row` / `.dcard` classes.
- */
 export function ZcodePanel({
+  clients, openKeys, draftName, setDraftName,
   language,
   onAccountsChange,
+  onLinksChange,
   backupRevision,
   looks,
   onLookChange,
 }: {
+  draftName:string; setDraftName:(value:string)=>void;
+  clients: ClientProfile[]; openKeys:()=>void;
   language: "ru" | "en";
   backupRevision: number;
+  onLinksChange: (rows: {is_active:boolean}[]) => void;
   onAccountsChange?: (accounts: ZcodeAccountInfo[]) => void;
   /** Shared with the Codex and Claude lists so one store owns every mark. */
   looks: Record<string, AccountLook>;
@@ -111,14 +120,20 @@ export function ZcodePanel({
 }) {
   const ru = language === "ru";
   const [items, setItems] = useState<ZcodeAccountInfo[]>([]);
+  const [links, setLinks] = useState<LinkedLogin[]>([]);
+  const [liveZcode, setLiveZcode] = useState(false);
+  const [filter, setFilter] = useState<"all"|"ready"|"limit"|"error">("all");
+  const [adding, setAdding] = useState(false);
+  const loadSeq = useRef(0);
+  const searchRef = useRef<HTMLInputElement>(null);
   const [query, setQuery] = useState("");
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [action, setAction] = useState<DialogAction | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [capturing, setCapturing] = useState(false);
-  const [draftName, setDraftName] = useState("");
+
+
   const [menu, setMenu] = useState<{ id: string; x: number; y: number } | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
@@ -152,19 +167,58 @@ export function ZcodePanel({
   const cancelNameRef = useRef(false);
 
   const load = useCallback(async () => {
+    const request = ++loadSeq.current;
     try {
-      const list = await invokeBackend<ZcodeAccountInfo[]>("list_zcode_accounts");
+      const [list, detected, hasLogin] = await Promise.all([
+        invokeBackend<ZcodeAccountInfo[]>("list_zcode_accounts"),
+        isTauriRuntime() ? invokeBackend<LinkedLogin[]>("list_linked_accounts").catch(() => null) : [],
+        isTauriRuntime() ? invokeBackend<boolean>("has_zcode_login").catch(() => false) : false,
+      ]);
+      if (request !== loadSeq.current) return false;
       setItems(list);
+      setLiveZcode(hasLogin);
       onAccountsChange?.(list);
-      setError(null);
+      setLinks(previous=>(detected??[]).map(row=>({...row,
+        native:row.is_active?previous.find(p=>p.id===row.id && p.is_active)?.native:undefined
+      })));
+      const go=detected?.find(row=>row.is_active && row.integration==="opencode" && row.id.startsWith("oc:"));
+      if(go && isTauriRuntime()){
+        void invokeBackend<NativeLimit[]>("native_opencode_limits",{id:go.id}).then(native=>{
+          if(request!==loadSeq.current)return;
+          setLinks(list=>list.map(row=>row.id===go.id && row.is_active?{...row,native}:row));
+        }).catch(()=>{
+          if(request===loadSeq.current)setLinks(list=>list.map(row=>row.id===go.id?{...row,native:[]}:row));
+        });
+      }
+      onLinksChange([
+        ...(detected ?? []),
+        ...(hasLogin && !list.some(a=>a.is_active) ? [{is_active:true}] : []),
+      ]);
+      setError(detected ? null : ru_en(ru, "Не удалось прочитать входы OpenCode", "Could not read OpenCode sign-ins"));
       return true;
     } catch (e) {
-      setError(String(e));
+      if (request === loadSeq.current) setError(String(e));
       return false;
     }
-  }, [onAccountsChange]);
+  }, [onAccountsChange, onLinksChange, ru]);
 
-  useEffect(() => { void load(); }, [load, backupRevision]);
+  useEffect(() => {
+    void load();
+    const refresh = () => { if (!document.hidden) void load(); };
+    const focusSearch = (event: KeyboardEvent) => {
+      if (event.key === "/" && !event.ctrlKey && !event.altKey && !event.metaKey &&
+        !(event.target instanceof HTMLInputElement) && !document.querySelector("dialog[open]")) {
+        event.preventDefault(); searchRef.current?.focus();
+      }
+    };
+    window.addEventListener("keydown", focusSearch);
+    window.addEventListener("focus", refresh);
+    return () => {
+      ++loadSeq.current;
+      window.removeEventListener("focus", refresh);
+      window.removeEventListener("keydown", focusSearch);
+    };
+  }, [load, backupRevision]);
 
   const run = async (key: string, f: () => Promise<unknown>) => {
     setBusy(key);
@@ -201,7 +255,28 @@ export function ZcodePanel({
   };
 
   const search = query.trim().toLocaleLowerCase();
-  const shown = items.filter(({ name }) => name.toLocaleLowerCase().includes(search));
+  const newZcode = liveZcode && !items.some(a => a.is_active);
+  const all: OtherRow[] = [...items, ...links.map(link => ({
+    id:link.id,name:link.name,is_active:link.is_active,plan:null,created_at:"",entitlement:"none" as const,link
+  }))];
+  if (newZcode) all.unshift({
+    id:LIVE_ZCODE,name:"ZCode",is_active:true,plan:null,created_at:"",entitlement:"none",
+    link:{id:LIVE_ZCODE,name:"ZCode",integration:"ZCode",is_active:true,saved:false,available:true,last_active:null}
+  });
+  const usage=useProviderUsage(ru,clients,openKeys,setAction,backupRevision);
+  const shown = all.filter(a => {
+    if(filter!=="all" && usage.status(a)!==filter)return false;
+    return [a.name,usage.email(a), a.link ? clientName(a.link) : "Z.ai ZCode"].some(v => v.toLocaleLowerCase().includes(search));
+  }).sort((a,b) => Number(b.is_active)-Number(a.is_active));
+  const saveLink = async (item:LinkedLogin, save:boolean) => {
+    if (await run(item.id, () => invokeBackend("set_account_link", {id:item.id,save}))) {
+      setSelectedId(item.id); setAdding(false); setFilter("all"); setQuery("");
+    }
+  };
+  const stateLabel = (item:LinkedLogin) => item.is_active ? ru_en(ru,"Активен","Active")
+    : !item.available ? ru_en(ru,"Вход не найден","Sign-in missing")
+    : item.last_active ? ru_en(ru,"Был активен","Previously active")
+    : ru_en(ru,"Доступен","Available");
   const selected = shown.find((a) => a.id === selectedId) ?? shown.find((a) => a.is_active) ?? shown[0] ?? null;
 
   useEffect(() => {
@@ -232,22 +307,6 @@ export function ZcodePanel({
     void run(selected.id, () => invokeBackend("rename_zcode_account", { id: selected.id, name: trimmed }));
   };
 
-  const importFromFile = async () => {
-    try {
-      const path = await pickZcodeCredentialsFile();
-      if (!path) return;
-      const suggested = ru_en(ru, "Импорт", "Imported") + " " + new Date().toLocaleDateString(ru ? "ru-RU" : "en-GB");
-      setAction({
-        title: ru_en(ru, "Импорт аккаунта ZCode", "Import ZCode account"),
-        confirm: ru_en(ru, "Импортировать", "Import"),
-        field: { label: ru_en(ru, "Имя аккаунта", "Account name"), initial: suggested },
-        run: (name) => void run("import", () => invokeBackend("import_zcode_account_from_file", { name, path })),
-      });
-    } catch (error) {
-      setError(String(error));
-    }
-  };
-
   const remove = (account: ZcodeAccountInfo) => {
     setAction({
       title: ru_en(ru, `Удалить «${account.name}»?`, `Delete “${account.name}”?`),
@@ -263,7 +322,7 @@ export function ZcodePanel({
     const ok = await run("capture", () => invokeBackend("capture_zcode_account", { name }));
     if (ok) {
       setDraftName("");
-      setCapturing(false);
+      setAdding(false); setFilter("all"); setQuery(""); setSelectedId(null);
     }
   };
 
@@ -271,6 +330,7 @@ export function ZcodePanel({
 
   return (
     <div className="workbench">
+      {usage.modal}
       {menuTarget && menu && (
         <>
           <div className="ctx-scrim" onClick={() => setMenu(null)} onContextMenu={(e) => { e.preventDefault(); setMenu(null); }} />
@@ -337,57 +397,56 @@ export function ZcodePanel({
       {/* Left column: snapshot list */}
       <div className="col-list">
         <div className="list-head">
-          <label className="search">
-            <Search size={14} />
-            <input value={query} onChange={(event) => setQuery(event.target.value)}
-              placeholder={ru_en(ru, "Поиск аккаунтов…", "Search accounts…")}
-              aria-label={ru_en(ru, "Поиск аккаунтов", "Search accounts")} />
-          </label>
-          <div className="filters cli-list-actions">
-            <button type="button" className="chip" title={ru_en(ru, "Обновить", "Reload")} onClick={() => void load()}>
-              <RefreshCcw size={12} />
-            </button>
-            <button
-              type="button"
-              className="chip"
-              disabled={busy !== null}
-              title={ru_en(ru, "Импортировать credentials.json", "Import a credentials.json")}
-              onClick={() => void importFromFile()}
-            >
-              {busy === "import" ? <Loader2 size={12} className="spin" /> : <Upload size={12} />}
-            </button>
-            <button
-              type="button"
-              className={"chip chip--add" + (capturing ? " is-active" : "")}
-              onClick={() => setCapturing((v) => !v)}
-              title={ru_en(ru, "Сохранить текущий вход ZCode", "Capture the current ZCode sign-in")}
-            >
-              {capturing ? <X size={12} /> : <Plus size={12} />} {ru_en(ru, "аккаунт", "account")}
-            </button>
-          </div>
-          {capturing && (
-            <div className="search">
-              <FolderInput size={14} />
-              <input
-                autoFocus
-                value={draftName}
-                placeholder={ru_en(ru, "имя текущего аккаунта…", "current account name…")}
-                onChange={(e) => setDraftName(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") void capture();
-                  if (e.key === "Escape") { setCapturing(false); setDraftName(""); }
-                }}
-              />
-              <button
-                type="button"
-                className="icon-btn icon-btn--xs"
-                disabled={!draftName.trim() || busy !== null}
-                onClick={() => void capture()}
-              >
-                {busy === "capture" ? <Loader2 size={12} className="spin" /> : <Check size={12} />}
+          <AccountToolbar ru={ru} inputRef={searchRef} placeholder={ru_en(ru, "Имя или почта", "Name or email")}
+            query={query} onQuery={setQuery} onRefresh={()=>{void load();void usage.refresh(all)}} disabled={!!busy}
+            onAdd={()=>setAdding(true)}
+            addTitle={ru_en(ru,"Добавить текущий аккаунт","Add current account")}
+            filters={[
+              {id:"all",label:ru_en(ru,"Все","All")},
+              {id:"ready",label:ru_en(ru,"Готов","Ready"),dot:"var(--ok)"},
+              {id:"limit",label:ru_en(ru,"Лимит","Limit"),dot:"var(--warn)"},
+              {id:"error",label:ru_en(ru,"Сбой","Error"),dot:"var(--bad)"},
+            ]} filter={filter} onFilter={setFilter}>
+            {usage.warm(all,true)}
+          </AccountToolbar>
+          {draftName.trim() && <button className="account-draft" onClick={()=>setAdding(true)}>
+            <PencilLine size={14}/><span className="account-draft-text"><strong>ZCode · {draftName}</strong>
+              <small>{ru_en(ru,"Добавление не завершено","Unfinished account")}</small></span>
+            <span className="account-draft-action">{ru_en(ru,"Продолжить","Resume")}</span>
+          </button>}
+          {adding && <ModalDialog account label={ru_en(ru,"Добавить аккаунт","Add account")} onClose={()=>setAdding(false)}>
+            <div className="config-header">
+              <div><h2>{ru_en(ru,"Добавить аккаунт","Add account")}</h2>
+                <p>{ru_en(ru,"Выберите текущий вход на этом компьютере.","Choose a sign-in on this computer.")}</p>
+              </div>
+              <button type="button" className="icon-btn icon-btn--md" onClick={()=>setAdding(false)}
+                title={draftName.trim()?ru_en(ru,"Свернуть","Minimize"):ru_en(ru,"Закрыть","Close")}>
+                {draftName.trim()?<Minus size={16}/>:<X size={16}/>}
               </button>
             </div>
-          )}
+            <div className="config-body">
+              {newZcode && <form className="profile-form" onSubmit={e=>{e.preventDefault();if(!busy)void capture()}}>
+                <label>{ru_en(ru,"Имя аккаунта ZCode","ZCode account name")}
+                  <input className="ui-input" value={draftName} onChange={e=>setDraftName(e.target.value)} placeholder="ZCode" maxLength={160}/>
+                </label>
+                <button className="btn btn--primary btn--md" disabled={!draftName.trim()||!!busy}>
+                  <Plus size={14}/>{ru_en(ru,"Добавить текущий ZCode","Add current ZCode")}
+                </button>
+              </form>}
+              {links.filter(a=>a.available && !a.saved).map(a=><button type="button" key={a.id}
+                className="btn btn--ghost btn--md native-choice" disabled={!!busy} onClick={()=>void saveLink(a,true)}>
+                <Plus size={14}/>{loginLabel(a)}{a.is_active&&<Check size={14}/>}
+              </button>)}
+              {!newZcode && <p className="setting-hint">{liveZcode?ru_en(ru,"Текущий ZCode уже добавлен","Current ZCode already saved"):ru_en(ru,"Войдите в ZCode для добавления","Sign in to ZCode to add it")}</p>}
+              {links.every(a=>a.saved||!a.available)&&<p className="setting-hint">{ru_en(ru,"Нет новых входов OpenCode","No new OpenCode sign-ins")}</p>}
+              {error&&<p role="alert" className="banner banner--warn">{error}</p>}
+            </div>
+            <div className="add-account-actions"><div className="modal-footer add-account-footer">
+              {draftName.trim()&&<button className="btn btn--ghost btn--md discard-draft" disabled={!!busy} onClick={()=>setDraftName("")}>{ru_en(ru,"Удалить черновик","Discard draft")}</button>}
+              <button className="btn btn--ghost btn--md" disabled={!!busy} onClick={()=>void load()}><RefreshCcw size={14}/>{ru_en(ru,"Обновить","Refresh")}</button>
+              <button className="btn btn--ghost btn--md" onClick={()=>setAdding(false)}>{draftName.trim()?ru_en(ru,"Свернуть","Minimize"):ru_en(ru,"Закрыть","Close")}</button>
+            </div></div>
+          </ModalDialog>}
         </div>
 
         <div className="acc-list">
@@ -396,64 +455,33 @@ export function ZcodePanel({
               {error}
             </div>
           )}
-          {items.length === 0 ? (
-            <div className="zcode-list-copy">
-              <div style={{ color: "var(--text-2)", marginBottom: 8 }}>{ru_en(ru, "Снимков пока нет.", "No snapshots yet.")}</div>
-              {ru_en(
-                ru,
-                "«+ аккаунт» сохраняет вход, в котором ZCode находится прямо сейчас. Кнопка импорта берёт готовый credentials.json — он лежит в ~/.zcode/v2 рядом с config.json, оба нужны для входа.",
-                "“+ account” saves the sign-in ZCode is on right now. The import button takes an existing credentials.json — it sits in ~/.zcode/v2 next to config.json, and both are needed to sign in."
-              )}
-            </div>
+          {shown.length === 0 ? (
+            <div className="token-empty">{all.length ? ru_en(ru,"Нет совпадений","No matches") :
+              ru_en(ru,"Войдите в ZCode или OpenCode, затем обновите список.","Sign in to ZCode or OpenCode, then refresh.")}</div>
           ) : (
             shown.map((a) => {
-              const tint = colorHex(looks[a.id]?.color);
+              const unsaved = !!a.link && !a.link.saved;
+
+              const source = a.link ? clientName(a.link) : "ZCode";
+              const subtitle = a.id === LIVE_ZCODE ? ru_en(ru,"Текущий вход","Current sign-in")
+                : a.link ? (a.id.startsWith("env:") ? ru_en(ru,"Ключ окружения","Environment key") : source)
+                : source + " · " + planName(a.entitlement, ru);
               return (
-                <button
-                  type="button"
-                  key={a.id}
-                  className={[
-                    "acc-row",
-                    selected?.id === a.id ? "is-selected" : "",
-                    a.is_active ? "is-active-acc" : "",
-                  ].join(" ")}
-                  aria-pressed={selected?.id === a.id}
-                  data-tier={zcodeTierName(a.entitlement)}
-                  data-tinted={tint ? "" : undefined}
-                  style={tint ? ({ "--tint": tint } as CSSProperties) : undefined}
-                  onClick={() => setSelectedId(a.id)}
-                  onContextMenu={(event: ReactMouseEvent) => {
+                <AccountRow key={a.id} title={a.name} subtitle={usage.email(a)||subtitle}
+                  ru={ru} selected={a.id === selected?.id} active={a.is_active}
+                  unsaved={unsaved} look={looks[a.id]} tier={zcodeTierName(a.entitlement)}
+                  paid={a.entitlement === "coding"}
+                  className={[a.entitlement !== "coding" && "is-free", usage.status(a)==="error" && "is-dead", usage.status(a)==="limit" && "is-exhausted"].filter(Boolean).join(" ")}
+                  badges={<><ZcodeMark entitlement={a.entitlement}/>{unsaved && !!a.link?.native?.length && <Plus size={12} aria-label={ru_en(ru,"Не добавлен","Not added")}/>}</>}
+                  onClick={()=>setSelectedId(a.id)}
+                  onContextMenu={a.link ? undefined : event => {
                     event.preventDefault();
                     setSelectedId(a.id);
-                    setMenu({ id: a.id, x: event.clientX, y: event.clientY });
-                  }}
-                >
-                  <ProfileMark look={looks[a.id]} />
-                  <span className="acc-main">
-                    <span className="acc-top">
-                      <span className="acc-name">{a.is_active && "✓ "}{a.name}</span>
-                      <ZcodeMark entitlement={a.entitlement} />
-                    </span>
-                    <span className="acc-sub">
-                      {planName(a.entitlement, ru)}
-                    </span>
-                  </span>
-                  <span className="acc-right">
-                    {(() => {
-                      // GLM token grants — the only quota ZCode writes to disk.
-                      const tokens = totalRemaining(a.plan);
-                      if (tokens === null) return null;
-                      return (
-                        <>
-                          <span className="acc-pct" style={{ color: a.is_active ? "var(--accent)" : "var(--text)" }}>
-                            {formatUnits(tokens)}
-                          </span>
-                          <span className="acc-sub">{ru_en(ru, "токенов GLM", "GLM tokens")}</span>
-                        </>
-                      );
-                    })()}
-                  </span>
-                </button>
+                    setMenu({ id:a.id, x:event.clientX, y:event.clientY });
+                  }}>
+                  {unsaved && !a.link?.native?.length ? <span className="unsaved-label"><Plus size={12}/>{ru_en(ru,"Не добавлен","Not added")}</span>
+                    : usage.limits(a,true)}
+                </AccountRow>
               );
             })
           )}
@@ -462,37 +490,66 @@ export function ZcodePanel({
 
       {/* Right column: detail card */}
       <div className="col-detail">
-        {!selected ? (
+        {selected?.link ? (
+          <AccountCard key={selected.id} active={selected.is_active} ru={ru}
+            provider={clientName(selected.link)} unsaved={!selected.link.saved}
+            look={looks[selected.id]} onLookChange={selected.id === LIVE_ZCODE ? undefined : next=>onLookChange(selected.id,next)}
+            name={<span className="dhead-name-row"><span className="native-name">{selected.name}</span></span>}
+            subtitle={usage.subtitle(selected,clientName(selected.link))}
+            tags={<span className={"tag " + (selected.link.saved ? "tag--neutral" : "tag--amber")}>
+              {selected.link.saved ? ru_en(ru,"В списке","Saved") : ru_en(ru,"Не добавлен","Not added")}
+            </span>}
+            actions={<>
+                {!selected.link.saved ? <button className="btn btn--primary btn--md" disabled={!!busy}
+                  onClick={()=>{ if(selected.id===LIVE_ZCODE) { setAdding(true); } else void saveLink(selected.link!,true); }}><Plus size={14}/>{selected.is_active ? ru_en(ru,"Добавить текущий","Add current account") : ru_en(ru,"Добавить","Add account")}</button>
+                  : !selected.is_active && selected.link.available && selected.id.startsWith("oc:") &&
+                    <button className="btn btn--primary btn--md" disabled={!!busy} onClick={()=>void run(selected.id,()=>invokeBackend("switch_opencode_login",{id:selected.id}))}><Zap size={14}/>{ru_en(ru,"Переключить","Switch")}</button>}
+            </>}
+            banners={<>
+            {error && <div role="alert" className="banner banner--warn">{error}</div>}
+            </>}
+            details={<>
+              <div className="sec-label"><span className="sec-label-txt"><span className="sec-label-mark">//</span>{ru_en(ru,"Параметры","Details")}</span><span className="sec-label-rule"/></div>
+              <div className="meta">
+                <div className="meta-row"><span className="meta-key">{ru_en(ru,"Статус","Status")}</span><span className="meta-val">{stateLabel(selected.link)}</span></div>
+                <div className="meta-row"><span className="meta-key">{ru_en(ru,"Сервис","Service")}</span><span className="meta-val">{selected.link.integration}</span></div>
+              </div>
+              {usage.details(selected)}
+            </>}
+            footer={<>
+              <button className="btn btn--ghost btn--md" onClick={()=>{void load();void usage.refresh([selected])}}><RefreshCcw size={14}/>{ru_en(ru,"Обновить","Refresh")}</button>
+              {usage.warm([selected])}
+              <span className="dfoot-spacer"/>
+              {selected.link.saved && <button className="btn btn--ghost btn--md" disabled={!!busy} onClick={()=>setAction({
+                title:ru_en(ru,"Убрать из Switcher?","Remove from Switcher?"),confirm:ru_en(ru,"Убрать","Remove"),danger:true,
+                run:()=>void saveLink(selected.link!,false)})}><Trash2 size={14}/>{ru_en(ru,"Убрать","Remove")}</button>}
+            </>}>
+                <div className="sec-label"><span className="sec-label-txt"><span className="sec-label-mark">//</span>{ru_en(ru,"Лимиты использования","Usage limits")}</span><span className="sec-label-rule"/></div>
+              {usage.limits(selected)}
+              {selected.link.native?.length ? null : selected.id===LIVE_ZCODE
+                ? <p className="token-hint">{ru_en(ru,"Добавьте текущий вход перед переключением.","Save this sign-in before switching.")}</p>
+                :
+                <p className="token-hint">{selected.id.startsWith("oc:") ? ru_en(ru,"Вход хранится в OpenCode. Switcher сохраняет только ссылку на него.","OpenCode manages this sign-in. Switcher saves only a reference.") : ru_en(ru,"Ключ доступен через окружение. Текущий вход клиента не подтверждён.","Key available in the environment. Client sign-in unconfirmed.")}</p>
+              }
+          </AccountCard>
+        ) : !selected ? (
+
           <div className="detail-empty">
             <div style={{ textAlign: "center" }}>
               <Boxes size={32} style={{ opacity: 0.4, marginBottom: 10 }} />
               <div>
                 {ru_en(
                   ru,
-                  "войдите в нужный аккаунт в ZCode и сохраните снимок",
-                  "sign in to an account in ZCode, then capture a snapshot"
+                  "Выберите аккаунт или добавьте текущий вход",
+                  "Select an account or add your current sign-in"
                 )}
               </div>
             </div>
           </div>
         ) : (
-          <div className="detail">
-            <div
-              className="dcard"
-              data-tinted={colorHex(looks[selected.id]?.color) ? "" : undefined}
-              style={colorHex(looks[selected.id]?.color) ? ({ "--tint": colorHex(looks[selected.id]?.color) } as CSSProperties) : undefined}
-            >
-              <div className="dcard-bar" />
-
-              <div className="dhead">
-                <LookButton key={selected.id} look={looks[selected.id]} ru={ru} onChange={next => onLookChange(selected.id, next)} />
-                <div className="dhead-main">
-                  <div className="dhead-eyebrow">
-                    {selected.is_active
-                      ? <><Check size={12} /> {ru_en(ru, "Текущий вход ZCode", "Current ZCode sign-in")}</>
-                      : <>Z.ai · {ru_en(ru, "снимок входа", "sign-in snapshot")}</>}
-                  </div>
-                  <div className="dhead-name dhead-name-row">
+          <AccountCard key={selected.id} active={selected.is_active} ru={ru} provider="ZCode"
+            look={looks[selected.id]} onLookChange={next=>onLookChange(selected.id,next)}
+            name={<span className="dhead-name-row">
                     {editingName ? (
                       <input
                         ref={nameInputRef}
@@ -508,22 +565,17 @@ export function ZcodePanel({
                     ) : (
                       <>
                         <button type="button" className="dhead-name-btn" onClick={() => setEditingName(true)} title={ru_en(ru, "Переименовать", "Rename")}>
-                          <span>{selected.name}</span>
+                          <span data-paid={selected.entitlement==="coding" || undefined}>{selected.name}</span>
                           <PencilLine size={15} className="edit-pencil" />
                         </button>
-                        <ZcodeMark entitlement={selected.entitlement} size={18} />
                       </>
                     )}
-                  </div>
-
-                  <div className="dhead-tags">
-                    <span className="tag tag--neutral">
-                      <Boxes size={11} /> Z.ai / ZCode
-                    </span>
-                  </div>
-                </div>
-
-                <div className="dhead-actions">
+            </span>}
+            subtitle={usage.subtitle(selected,"Z.ai / ZCode")}
+            tags={<span className={"tag " + (selected.entitlement==="coding" ? "tag--plan-native" : "tag--neutral")}>
+              <ZcodeMark entitlement={selected.entitlement}/> {planName(selected.entitlement,ru)}
+            </span>}
+            actions={<>
                   {!selected.is_active && (
                     <button
                       type="button"
@@ -535,9 +587,8 @@ export function ZcodePanel({
                       {busy === selected.id ? ru_en(ru, "Переключение…", "Switching…") : ru_en(ru, "Переключить", "Switch")}
                     </button>
                   )}
-                </div>
-              </div>
-
+            </>}
+            banners={<>
               {error && (
                 <div className="banner banner--bad" role="alert">
                   <X size={17} />
@@ -550,80 +601,8 @@ export function ZcodePanel({
                   <div className="banner-txt">{notice}</div>
                 </div>
               )}
-
-              <div className="dbody">
-                <div className="dbody-col">
-                  <div className="sec-label">
-                    <span className="sec-label-txt"><span className="sec-label-mark">//</span>{ru_en(ru, "План и токены GLM", "Plan and GLM tokens")}</span>
-                    <span className="sec-label-rule" />
-                  </div>
-                  <div className="limit-block">
-                    <div className="limit-item">
-                      <div className="limit-top">
-                        <span className="limit-label">{ru_en(ru, "План", "Plan")}</span>
-                        <span
-                          className="limit-pct"
-                          style={{
-                            color: selected.entitlement === "coding" ? "var(--tier-plus)" : "var(--text-2)",
-                            display: "inline-flex", alignItems: "center", gap: 6,
-                          }}
-                        >
-                          <ZcodeMark entitlement={selected.entitlement} size={14} />
-                          {planName(selected.entitlement, ru)}
-                        </span>
-                      </div>
-                    </div>
-                    {selected.plan?.plans?.length || selected.plan?.balances?.length ? (
-                      <>
-                      {selected.plan.plans.map((plan) => (
-                        <div className="limit-item" key={plan.name + String(plan.ends_at)}>
-                          <div className="limit-top">
-                            <span className="limit-label">{plan.name}</span>
-                            <span className="limit-pct" style={{ color: plan.status === "active" ? "var(--ok)" : "var(--text-3)" }}>
-                              {plan.status === "active" ? ru_en(ru, "активна", "active") : plan.status}
-                            </span>
-                          </div>
-                          <div className="limit-eta">
-                            <Clock size={12} /> {formatEndsAt(plan.ends_at, ru)}
-                          </div>
-                        </div>
-                      ))}
-                      {selected.plan.balances.map((balance) => {
-                        const total = balance.total_units ?? 0;
-                        const left = balance.remaining_units ?? 0;
-                        const pct = total > 0 ? Math.max(0, Math.min(100, (left / total) * 100)) : null;
-                        return (
-                          <div className="limit-item" key={balance.show_name + String(balance.total_units)}>
-                            <div className="limit-top">
-                              <span className="limit-label">{balance.show_name}</span>
-                              <span className="limit-pct">
-                                {formatUnits(left)}
-                              </span>
-                            </div>
-                            <span className="meter" style={{ height: 6 }}>
-                              <span
-                                className={"meter-fill meter-fill--" + (pct !== null && pct <= 15 ? "amber" : "accent")}
-                                style={{ width: (pct !== null ? Math.max(2, pct) : 2) + "%" }}
-                              />
-                            </span>
-                            <div className="limit-eta">
-                              <Coins size={12} /> {formatUnits(left)} / {formatUnits(balance.total_units)}
-                            </div>
-                          </div>
-                        );
-                      })}
-                      </>
-                    ) : (
-                      <p className="token-hint" style={{ margin: 0 }}>
-                        {selected.is_active
-                          ? ru_en(ru, "Ждём ответа ZCode — гранты появятся после его ближайшего запроса.", "Waiting for ZCode — grants appear after its next request.")
-                          : ru_en(ru, "Переключись на этот аккаунт, чтобы прочитать гранты.", "Switch to this account to read its grants.")}
-                      </p>
-                    )}
-                  </div>
-                </div>
-
-                <div className="dbody-col">
+            </>}
+            details={<>
                   <div className="sec-label">
                     <span className="sec-label-txt"><span className="sec-label-mark">//</span>{ru_en(ru, "Параметры", "Details")}</span>
                     <span className="sec-label-rule" />
@@ -640,14 +619,14 @@ export function ZcodePanel({
                       <span className="meta-val">{formatDate(selected.created_at, ru)}</span>
                     </div>
                   </div>
-                </div>
-              </div>
-
-              <div className="dfoot">
-                <button type="button" className="btn btn--ghost btn--md" disabled={busy !== null} onClick={() => void load()}>
+              {usage.details(selected)}
+            </>}
+            footer={<>
+                <button type="button" className="btn btn--ghost btn--md" disabled={busy !== null} onClick={() => {void load();void usage.refresh([selected])}}>
                   <RefreshCcw size={14} /> {ru_en(ru, "Обновить", "Refresh")}
                 </button>
-                <span className="dfoot-spacer" />
+                {usage.warm([selected])}
+              <span className="dfoot-spacer" />
                 <button
                   type="button"
                   className="icon-btn icon-btn--md"
@@ -657,9 +636,50 @@ export function ZcodePanel({
                 >
                   <Trash2 size={16} />
                 </button>
-              </div>
-            </div>
-          </div>
+            </>}>
+                  <div className="sec-label">
+                    <span className="sec-label-txt"><span className="sec-label-mark">//</span>{ru_en(ru, "Лимиты использования", "Usage limits")}</span>
+                    <span className="sec-label-rule" />
+                  </div>
+                  {usage.limits(selected)}
+                  <div className="limit-block">
+                    {selected.plan?.plans?.length || selected.plan?.balances?.length ? (
+                      <>
+                      {selected.plan.plans.map((plan) => (
+                        <div className="limit-item" key={plan.name + String(plan.ends_at)}>
+                          <div className="limit-top">
+                            <span className="limit-label">{plan.name}</span>
+                            <span className="limit-pct" style={{ color: plan.status === "active" ? "var(--ok)" : "var(--text-3)" }}>
+                              {plan.status === "active" ? ru_en(ru, "активна", "active") : plan.status}
+                            </span>
+                          </div>
+                          <div className="limit-eta">
+                            <Clock size={12} /> {formatEndsAt(plan.ends_at, ru)}
+                          </div>
+                        </div>
+                      ))}
+                      {selected.plan.balances.map((balance) => {
+                        const left = balance.remaining_units ?? (balance.total_units!=null && balance.used_units!=null ? balance.total_units-balance.used_units : null);
+                        return (
+                          <div className="limit-item" key={balance.show_name + String(balance.total_units)}>
+                            <div className="limit-top">
+                              <span className="limit-label">{balance.show_name}</span>
+                              <span className="limit-pct">
+                                {formatUnits(left)}
+                              </span>
+                            </div>
+                            <div className="limit-eta">
+                              <Coins size={12} /> {formatUnits(left)} / {formatUnits(balance.total_units)}
+                            </div>
+                          </div>
+                        );
+                      })}
+                      </>
+                    ) : (
+                      null
+                    )}
+                  </div>
+          </AccountCard>
         )}
       </div>
       {action && <ActionDialog action={action} cancel={ru_en(ru, "Отмена", "Cancel")} onClose={() => setAction(null)} />}
