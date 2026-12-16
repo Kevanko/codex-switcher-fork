@@ -1,11 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import type { AccountWithUsage, UsageInfo } from "../types";
 import { invokeBackend, isTauriRuntime } from "../lib/platform";
-import { isIdleWindow, warmWindow } from "../lib/usageModel";
+import { isIdleWindow, warmWindow, confirmedWarmReset, legacyRecheck, WARM_RECHECK_MS } from "../lib/usageModel";
 
 import { allowsWarmup } from "../lib/background";
 
 const key = "switcher.quota-warmup.v1";
+const stateKey = (id: string) => "switcher.warm-state.v2." + id;
+type Guard = { until: number; confirmed: boolean };
 type Preferences = Record<string, number>;
 function readPreferences(): Preferences {
   try {
@@ -26,7 +28,7 @@ export function useQuotaActions(accounts: AccountWithUsage[], ru: boolean,
   const [litUntil, setLitUntil] = useState<Record<string, number>>({});
   const [queue, setQueue] = useState<string[]>([]);
   const [pause, setPause] = useState(() => Number(localStorage.getItem(key + ".pause")) || 0);
-  const recent = useRef<Record<string, number>>({});
+  const recent = useRef<Record<string, Guard>>({});
   const cancelled = useRef(false);
   const [wake, tick] = useState(0);
   const save = (next: Preferences) => {
@@ -47,7 +49,7 @@ export function useQuotaActions(accounts: AccountWithUsage[], ru: boolean,
     const next = { ...prefs };
     if (enabled(id)) delete next[id];
     try {
-      if (!enabled(id)) next[id] = Number(localStorage.getItem(key + "." + id)) || 0;
+      if (!enabled(id)) next[id] = 0;
       save(next);
     }
     catch { toast(ru ? "Не удалось сохранить настройку" : "Cannot save preference", true); }
@@ -55,8 +57,25 @@ export function useQuotaActions(accounts: AccountWithUsage[], ru: boolean,
 
   const eligible = accounts.filter(a => isIdleWindow(a) && !a.usageLoading && !a.usageWarning &&
     (a.usage?.secondary_used_percent ?? 0) < 100);
-  const guard = (id: string) => Math.max(prefs[id] || 0, recent.current[id] || 0,
-    Number(localStorage.getItem(key + "." + id)) || 0);
+  const state = (id: string): Guard => {
+    if (recent.current[id]) return recent.current[id];
+    try {
+      const raw = localStorage.getItem(stateKey(id));
+      if (raw) {
+        const saved = JSON.parse(raw);
+        if (Number.isFinite(saved?.until) && typeof saved.confirmed === "boolean") return saved;
+      }
+    } catch { /* Fall back to the old attempt timestamp. */ }
+    const legacy = Math.max(prefs[id] || 0, Number(localStorage.getItem(key + "." + id)) || 0);
+    const minutes = warmWindow(accounts.find(a => a.id === id)?.usage)?.minutes;
+    return { confirmed: false, until: minutes ? legacyRecheck(legacy, minutes, Date.now()) : 0 };
+  };
+  const guard = (id: string) => state(id).until;
+  const recheckAt = (a: AccountWithUsage) => {
+    const saved = state(a.id);
+    return enabled(a.id) && !saved.confirmed && saved.until > Date.now() && !pending &&
+      !a.last_sign_in_issue && !a.deactivated ? saved.until : 0;
+  };
   const candidates = eligible.filter(a => guard(a.id) <= Date.now()).map(a => a.id);
   const cancel = () => { cancelled.current = true; setQueue([]); };
   const once = (ids: string[]) => {
@@ -98,44 +117,47 @@ export function useQuotaActions(accounts: AccountWithUsage[], ru: boolean,
         setPause(until);
         localStorage.setItem(key + ".pause", String(until));
       };
+      const remember = (until: number, confirmed = false) => {
+        const saved = { until, confirmed };
+        recent.current[id] = saved;
+        localStorage.setItem(stateKey(id), JSON.stringify(saved));
+      };
       try {
-        // The retry guard is separate from auto opt-in, including after reload.
-        const until = now + w.minutes * 60000;
-        recent.current[id] = until;
-        localStorage.setItem(key + "." + id, String(until));
+        // A crash or uncertain response only delays the next preflight.
+        remember(now + WARM_RECHECK_MS);
         defer(15000);
-        const sent = await invokeBackend<boolean>("start_quota_window", { accountId: id, minutes: w.minutes });
-        if (!sent) {
-          localStorage.removeItem(key + "." + id);
-          recent.current[id] = Date.now() + 330000;
-          await check();
-          return;
+        let sent: boolean;
+        try {
+          sent = await invokeBackend<boolean>("start_quota_window", { accountId: id, minutes: w.minutes });
+        } catch (error) {
+          if (String(error) !== "rejected") throw error;
+          // The stream may have ended before completion. Check usage, never replay here.
+          sent = false;
         }
-        await wait(3000);
+        if (sent) await wait(3000);
         const first = await check();
+        const observed = Date.now();
         let last = first;
         if (first.used === 0 && first.at) {
           await wait(6500);
           last = await check();
         }
-        const started = last.at && last.at * 1000 > Date.now() &&
-          ((last.used ?? 0) > 0 || (last !== first && last.at === first.at));
-        if (started) {
+        const reset = confirmedWarmReset(first, last, Date.now() - observed, Date.now());
+        if (reset) {
+          remember(reset, true);
           const until = Date.now() + 10000;
           setLitUntil(prev => ({ ...prev, [id]: until }));
+          toast(ru ? "Таймер запущен" : "Timer started");
+        } else {
+          remember(Date.now() + WARM_RECHECK_MS);
+          toast(ru ? "Старт не подтверждён. Повторная проверка через 15 мин." :
+            "Start unconfirmed. Recheck in 15 min.", true);
         }
-        toast(started ? (ru ? "Таймер запущен" : "Timer started")
-          : (ru ? "Сервер пока не подтвердил старт" : "Timer not confirmed yet"), !started);
-      } catch (error) {
-        // Preflight failed before a model request. Do not lose a full month on a busy switch.
-        if (["busy","unavailable","usage","missing"].includes(String(error))) {
-          recent.current[id] = Date.now() + 900000;
-          localStorage.setItem(key + "." + id, String(recent.current[id]));
-        }
+      } catch {
         setQueue([]);
         defer(900000);
-        toast(ru ? "Прогрев остановлен. Проверьте вход и лимиты. Пауза 15 мин." :
-          "Warm-up stopped. Check sign-in and limits. Paused for 15 min.", true, 6000);
+        toast(ru ? "Не удалось проверить прогрев. Пауза 15 мин." :
+          "Warm-up check failed. Paused for 15 min.", true, 6000);
       } finally {
         if (queue.length && !cancelled.current) setQueue(q => q.slice(1));
         setChecking(new Set());
@@ -171,5 +193,5 @@ export function useQuotaActions(accounts: AccountWithUsage[], ru: boolean,
     }
   }
 
-  return { marked, candidates, once, cancel, queue, pause, enabled, checking, pending, toggle, reset };
+  return { recheckAt, marked, candidates, once, cancel, queue, pause, enabled, checking, pending, toggle, reset };
 }

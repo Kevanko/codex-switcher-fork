@@ -8,7 +8,7 @@ const vite = await createServer({
   optimizeDeps: { noDiscovery: true },
 });
 after(() => vite.close());
-const { getVisibleLimitWindows: windows, getEffectiveRemainingPercent: left, nextQuotaRefreshAt: due, confirmedDeadline } =
+const { getVisibleLimitWindows: windows, getEffectiveRemainingPercent: left, nextQuotaRefreshAt: due, confirmedDeadline, confirmedWarmReset, legacyRecheck } =
   await vite.ssrLoadModule("/src/lib/usageModel.ts");
 
 const { allowsPoll, lastCheck, savedMethod, allowsWarmup, needsPrompt } = await vite.ssrLoadModule("/src/lib/background.ts");
@@ -60,6 +60,18 @@ test("warm-up on active and inactive profiles requires explicit opt-in independe
   assert.equal(allowsWarmup({...a, is_active:false, last_sign_in_issue:"stale"}, true), false);
   assert.equal(allowsWarmup({...a, provider:"claude"}, true), false);
   assert.equal(allowsWarmup({...a, deactivated:true}, true), false);
+});
+
+test("unconfirmed attempts expire after 15 min, confirmed windows use server time", () => {
+  const t = 1800000000000;
+  const window = { minutes: 300, secondary: false, used: 0, at: t / 1000 + 18000 };
+  assert.equal(legacyRecheck(t + 18000000, 300, t), t + 900000);
+  assert.ok(legacyRecheck(t + 18000000, 300, t + 3600000) < t + 3600000);
+  assert.equal(confirmedWarmReset(window, {...window, at:window.at+6}, 6500, t), 0);
+  assert.equal(confirmedWarmReset(window, window, 0, t), 0);
+  assert.equal(confirmedWarmReset(window, window, 6500, t), window.at*1000);
+  assert.equal(confirmedWarmReset(window, {...window, used:1}, 0, t), window.at*1000);
+  assert.equal(confirmedWarmReset(window, {...window, used:1, at:0}, 0, t), 0);
 });
 
 const now = Math.floor(Date.now() / 1000);

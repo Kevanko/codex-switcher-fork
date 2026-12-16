@@ -332,6 +332,7 @@ export function AccountDetailPanel({
   const [dialog, setDialog] = useState<"warm" | "reset" | null>(null);
   const ru = locale === "ru";
   const warm = quota.enabled(account.id);
+  const recheckAt = quota.recheckAt(account);
   const [mode, setMode] = useState(() => modeFor(account.id));
   const [prompt, setPrompt] = useState(() => promptEnabled(account.id));
   const [modeError, setModeError] = useState(false);
@@ -616,6 +617,10 @@ export function AccountDetailPanel({
                       (ru ? " · ≈ 5 мин активно, 15 мин в фоне" : " · ≈ 5 min active, 15 min inactive")}
                   </div>
                   {modeError && <span role="alert">{ru ? "Не удалось сохранить" : "Could not save setting"}</span>}
+                  {recheckAt > 0 && <span className="setting-hint" role="status">
+                    {ru ? "Прогрев не подтверждён · проверка в " : "Warm-up unconfirmed · check at "}
+                    {new Date(recheckAt).toLocaleTimeString(ru ? "ru-RU" : "en-GB", { hour: "2-digit", minute: "2-digit" })}
+                  </span>}
                 </section>
               )}
               {isCodex && (

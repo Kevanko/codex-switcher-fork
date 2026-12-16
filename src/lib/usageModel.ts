@@ -31,6 +31,22 @@ export function warmWindow(u?: UsageInfo | null) {
     at: secondary ? u.secondary_resets_at : u.primary_resets_at };
 }
 
+export const WARM_RECHECK_MS = 15 * 60_000;
+
+// Older builds recorded attempt time + window length before knowing the outcome.
+export function legacyRecheck(until: number, minutes: number, now: number) {
+  if (!Number.isFinite(until) || until <= now) return 0;
+  return Math.min(until, now + WARM_RECHECK_MS, Math.max(0, until - minutes * 60_000 + WARM_RECHECK_MS));
+}
+
+type WarmWindow = NonNullable<ReturnType<typeof warmWindow>>;
+export function confirmedWarmReset(first: WarmWindow, last: WarmWindow, elapsed: number, now: number) {
+  if (first.minutes !== last.minutes || first.secondary !== last.secondary ||
+      !last.at || last.at * 1000 <= now || last.used == null) return 0;
+  const stable = elapsed >= 4000 && first.at === last.at && first.used === 0;
+  return last.used > 0 || stable ? last.at * 1000 : 0;
+}
+
 export function confirmedDeadline(previous: AccountWithUsage, next: UsageInfo, now: number) {
   const w = warmWindow(next), old = warmWindow(previous.usage);
   if (!w?.at || w.at * 1000 <= now || next.error || next.from_cache || next.rate_limited ||
