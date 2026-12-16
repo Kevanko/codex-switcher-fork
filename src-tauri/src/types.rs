@@ -56,6 +56,8 @@ pub struct AccountsStore {
 impl AccountsStore {
     pub(crate) fn profile_count(&self) -> usize {
         self.accounts.len() + self.claude_token_accounts.len() + self.gateway_accounts.len() + self.zcode_accounts.len()
+            + ["linked_accounts_v1", "cli_profiles_v1"].iter()
+                .filter_map(|k| self.extra.get(*k)?.as_array()).map(Vec::len).sum::<usize>()
     }
 }
 
@@ -854,6 +856,7 @@ pub struct OAuthLoginInfo {
     pub auth_url: String,
     /// The local callback port
     pub callback_port: u16,
+    pub expires_at_ms: i64,
 }
 
 // ============================================================================

@@ -319,7 +319,7 @@ pub(crate) fn remove_with_session(
 ) -> Result<()> {
     with_store(|store| {
         anyhow::ensure!(store.accounts.iter().any(|a| a.id == account_id), "Account not found");
-        crate::backups::before_delete(store)?;
+        crate::backups::before_delete(store, "accounts", account_id)?;
         clear(store)?;
         let initial_len = store.accounts.len();
         store.accounts.retain(|a| a.id != account_id);

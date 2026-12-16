@@ -62,6 +62,7 @@ pub fn run() {
                 if let Err(error) = auth::storage::migrate_local_sign_in_fields() {
                     crate::applog::log("WARN", &format!("Sign-in storage migration: {error:#}"));
                 }
+                backups::start_periodic();
                 if let Err(error) = backups::snapshot_on_startup() {
                     crate::applog::log("WARN", &format!("Account backup: {error:#}"));
                 }
@@ -86,6 +87,9 @@ pub fn run() {
             add_account_from_file,
             add_claude_account_from_file,
             switch_account,
+            backups::trash::list_trash,
+            backups::trash::restore_trashed,
+            backups::trash::forget_trashed,
             backups::list_backups,
             backups::create_backup,
             backups::restore_backup,

@@ -3,6 +3,8 @@ import type { AccountWithUsage, UsageInfo } from "../types";
 import { invokeBackend, isTauriRuntime } from "../lib/platform";
 import { isIdleWindow, warmWindow } from "../lib/usageModel";
 
+import { allowsWarmup } from "../lib/background";
+
 const key = "switcher.quota-warmup.v1";
 type Preferences = Record<string, number>;
 function readPreferences(): Preferences {
@@ -67,7 +69,7 @@ export function useQuotaActions(accounts: AccountWithUsage[], ru: boolean,
     if (!isTauriRuntime() || lock.current || pending || !navigator.onLine) return;
     const now = Date.now();
     const next = queue.length ? eligible.find(a => a.id === queue[0]) :
-      eligible.filter(a => enabled(a.id)).sort((a,b) => guard(a.id) - guard(b.id))[0];
+      eligible.filter(a => allowsWarmup(a, enabled(a.id))).sort((a,b) => guard(a.id) - guard(b.id))[0];
     if (queue.length && (!next || guard(next.id) > now)) {
       setQueue(q => q.slice(1));
       return;

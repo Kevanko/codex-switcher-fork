@@ -8,6 +8,7 @@ import type {
   MailCode,
 } from "../types";
 import { invokeBackend, isTauriRuntime, type FileSource } from "../lib/platform";
+import { allowsPoll, lastCheck, pollChanged } from "../lib/background";
 import { confirmedDeadline, nextQuotaRefreshAt } from "../lib/usageModel";
 
 type SignInIssue = NonNullable<AccountInfo["last_sign_in_issue"]>;
@@ -151,6 +152,7 @@ export function useAccounts() {
   const [networkOffline, setNetworkOffline] = useState(false);
   const accountsRef = useRef<AccountWithUsage[]>([]);
   // Per-account pacing state for the automatic poll.
+  const lastBatch = useRef(0);
   const usageAttemptAtRef = useRef<Record<string, number>>({});
   // Bumped when an account gets a new session (re-login): answers to requests
   // started with the old session are dropped instead of overwriting fresh data.
@@ -244,8 +246,8 @@ export function useAccounts() {
           // Automatic poll: skip accounts refreshed recently or cooling down after a 429.
           const now = Date.now();
           list = list.filter((account) => {
-            if (account.last_sign_in_issue || account.deactivated || now < (usageBlockedUntilRef.current[account.id] ?? 0)) return false;
-            const lastAttempt = usageAttemptAtRef.current[account.id] ?? 0;
+            if (!navigator.onLine || !allowsPoll(account) || now < (usageBlockedUntilRef.current[account.id] ?? 0)) return false;
+            const lastAttempt = lastCheck(account, usageAttemptAtRef.current[account.id]);
             const base = account.is_active
               ? ACTIVE_USAGE_REFRESH_MS
               : INACTIVE_USAGE_REFRESH_MS;
@@ -262,6 +264,12 @@ export function useAccounts() {
         }
 
         list = list.filter(({ id }) => usageInFlight.current.get(id)?.generation !== (sessionGenRef.current[id] ?? 0));
+        if (options?.auto) {
+          if (Date.now() - lastBatch.current < 30000) return summary;
+          if (list.length) lastBatch.current = Date.now();
+          list = list.sort((a,b) => Number(b.is_active) - Number(a.is_active) ||
+            lastCheck(a, usageAttemptAtRef.current[a.id]) - lastCheck(b, usageAttemptAtRef.current[b.id])).slice(0, 3);
+        }
         if (list.length === 0) {
           return summary;
         }
@@ -457,7 +465,7 @@ export function useAccounts() {
     }
     const list = await loadAccounts(true, accountId);
     // Keep quota requests off the critical path of switching.
-    const pair = list.filter(a => ids.has(a.id) && !a.deactivated &&
+    const pair = list.filter(a => ids.has(a.id) && !a.deactivated && (a.provider === "claude" || allowsPoll(a)) &&
       Date.now() >= (usageBlockedUntilRef.current[a.id] ?? 0));
     if (pair.some(a => a.provider === "claude")) {
       for (const a of pair) void refreshSingleUsage(a.id).catch(() => {});
@@ -526,7 +534,7 @@ export function useAccounts() {
           });
         }
         const accountList = await loadAccounts();
-        await refreshUsage(accountList);
+        await refreshUsage(accountList, { auto: true });
       } catch (err) {
         throw err;
       }
@@ -556,7 +564,7 @@ export function useAccounts() {
 
   const startOAuthLogin = useCallback(async (accountName: string) => {
     try {
-      const info = await invokeBackend<{ auth_url: string; callback_port: number }>(
+      const info = await invokeBackend<{ auth_url: string; callback_port: number; expires_at_ms: number }>(
         "start_login",
         { accountName }
       );
@@ -669,7 +677,7 @@ export function useAccounts() {
           payload,
         });
         const accountList = await loadAccounts();
-        await refreshUsage(accountList);
+        await refreshUsage(accountList, { auto: true });
         return summary;
       } catch (err) {
         throw err;
@@ -697,7 +705,7 @@ export function useAccounts() {
           { path, passphrase }
         );
         const accountList = await loadAccounts();
-        await refreshUsage(accountList);
+        await refreshUsage(accountList, { auto: true });
         return summary;
       } catch (err) {
         throw err;
@@ -746,8 +754,8 @@ export function useAccounts() {
         "add_codex_account_from_active_session",
         { name }
       );
-      const accountList = await loadAccounts();
-      await refreshUsage(accountList);
+      await loadAccounts();
+      await refreshUsage([account]);
       return account;
     },
     [loadAccounts, refreshUsage]
@@ -793,27 +801,29 @@ export function useAccounts() {
   }, []);
 
   useEffect(() => {
-    void loadAccounts().then((accountList) => refreshUsage(accountList, { auto: true })).catch(() => {});
+    void loadAccounts().then((accountList) => refreshUsage(accountList.map(hydrateAccountUsage), { auto: true })).catch(() => {});
 
-    // Auto-refresh tick every 60 seconds; per-account pacing inside refreshUsage
-    // decides who actually gets fetched (active ~5 min, inactive ~15 min, both
-    // jittered) so we don't out-poll the provider on the shared active token.
-    const interval = setInterval(() => {
-      refreshUsage(undefined, { auto: true }).catch(() => {});
-    }, 60000);
-
-    return () => clearInterval(interval);
+    const tick = () => { void refreshUsage(undefined, { auto: true }).catch(() => {}); };
+    const resume = () => { if (!document.hidden) tick(); };
+    const interval = window.setInterval(tick, 60000);
+    window.addEventListener("focus", resume);
+    document.addEventListener("visibilitychange", resume);
+    return () => {
+      window.clearInterval(interval);
+      window.removeEventListener("focus", resume);
+      document.removeEventListener("visibilitychange", resume);
+    };
   }, [loadAccounts, refreshUsage]);
 
   // Share one deadline across profiles. Catch up after sleep or returning
   // from the tray without polling every account on focus.
   useEffect(() => {
-    const dueAt = (a: AccountWithUsage) => nextQuotaRefreshAt(a,
-      usageAttemptAtRef.current[a.id] ?? 0, usageBlockedUntilRef.current[a.id] ?? 0);
+    const dueAt = (a: AccountWithUsage) => allowsPoll(a) ? nextQuotaRefreshAt(a,
+      lastCheck(a, usageAttemptAtRef.current[a.id]), usageBlockedUntilRef.current[a.id] ?? 0) : Infinity;
     const refreshDue = () => {
       if (!navigator.onLine) return;
       const now = Date.now();
-      const due = accountsRef.current.filter(a => dueAt(a) <= now);
+      const due = accountsRef.current.filter(a => dueAt(a) <= now).slice(0, 3);
       if (due.length) void refreshUsage(due).catch(() => {});
     };
     let timer: number | undefined;
@@ -828,11 +838,13 @@ export function useAccounts() {
       }
     };
     schedule();
+    window.addEventListener(pollChanged, schedule);
     window.addEventListener("focus", schedule);
     window.addEventListener("online", schedule);
     document.addEventListener("visibilitychange", schedule);
     return () => {
       window.clearTimeout(timer);
+      window.removeEventListener(pollChanged, schedule);
       window.removeEventListener("focus", schedule);
       window.removeEventListener("online", schedule);
       document.removeEventListener("visibilitychange", schedule);

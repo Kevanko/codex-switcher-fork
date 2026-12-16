@@ -20,6 +20,7 @@ import {
   getMeterTone,
   formatResetAt,
 } from "../lib/accountPresentation";
+import { savedMethod } from "../lib/background";
 import { isAccountDead, getAccountFault, getVisibleLimitWindows } from "../lib/usageModel";
 import {
   useRef,
@@ -70,6 +71,7 @@ export function AccountListRow({
   useAccountClock();
   const remaining = getRemainingPercent(account);
   const signInNeeded = needsCodexSignIn(account);
+  const method = signInNeeded ? null : savedMethod(account);
   const subscriptionEnded = isSubscriptionEnded(account);
   const planVisual = getDisplayedPlan(account, signInNeeded);
   const dead = isAccountDead(account);
@@ -112,15 +114,15 @@ export function AccountListRow({
               <KeyRound size={13} />
             </span>
           )}
-          {!signInNeeded && (account.has_totp_secret ? (
-            <span className="acc-totp" title={locale_label("Код из приложения-аутентификатора", "Authenticator app code", locale)}>
-              <ShieldCheck size={12} />2FA
+          {!signInNeeded && account.provider === "codex" && account.auth_mode === "chat_g_p_t" && (
+            <span className={method === "totp" ? "acc-totp" : method === "mail" ? "acc-mail" : "acc-mail login-unconfirmed"}
+              title={method === "totp" ? locale_label("2FA настроена", "2FA configured", locale)
+                : method === "mail" ? locale_label("Почта привязана", "Mailbox linked", locale)
+                : method === "password" ? locale_label("Пароль сохранён", "Password saved", locale)
+                : locale_label("Вход через браузер", "Browser sign-in", locale)}>
+              {method === "totp" ? <><ShieldCheck size={12} />2FA</> : method === "password" ? <KeyRound size={12} /> : <Mail size={12} />}
             </span>
-          ) : account.mail_address && (
-            <span className="acc-mail" title={locale_label("Почта подключена: код входа заберём сами", "Mailbox linked: the login code is fetched for you", locale)}>
-              <Mail size={12} />
-            </span>
-          ))}
+          )}
       </>}
       extra={!signInNeeded && <>
           {(() => {

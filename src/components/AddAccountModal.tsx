@@ -37,7 +37,7 @@ interface AddAccountModalProps {
   onImportClaudeFile: (source: FileSource, name: string) => Promise<void>;
   onAddClaudeFromSession: (name: string) => Promise<unknown>;
   onClearClaudeSession: () => Promise<void>;
-  onStartOAuth: (name: string) => Promise<{ auth_url: string }>;
+  onStartOAuth: (name: string) => Promise<{ auth_url: string; expires_at_ms: number }>;
   onCompleteOAuth: () => Promise<unknown>;
   onCancelOAuth: () => Promise<void>;
   onOAuthFinished: () => void;
@@ -103,6 +103,16 @@ export function AddAccountModal({
   const [signInCompleted, setSignInCompleted] = useState(false);
   const [oauthPending, setOauthPending] = useState(false);
   const [authUrl, setAuthUrl] = useState("");
+  const [deadline, setDeadline] = useState(0);
+  const [browserFailed, setBrowserFailed] = useState(false);
+  const [seconds, setSeconds] = useState(0);
+  useEffect(() => {
+    if (!oauthPending || !deadline) return;
+    const update = () => setSeconds(Math.max(0, Math.ceil((deadline - Date.now()) / 1000)));
+    update();
+    const timer = window.setInterval(update, 1000);
+    return () => window.clearInterval(timer);
+  }, [oauthPending, deadline]);
   const [copied, setCopied] = useState(false);
   const [sessionCleared, setSessionCleared] = useState(false);
   const [confirmClearSession, setConfirmClearSession] = useState(false);
@@ -254,6 +264,11 @@ export function AddAccountModal({
       const info = await onStartOAuth(accountName);
       ownsOAuth = true;
       setAuthUrl(info.auth_url);
+      setBrowserFailed(false);
+      const end = info.expires_at_ms || Date.now() + 300000;
+      setDeadline(end);
+      setSeconds(Math.max(0, Math.ceil((end - Date.now()) / 1000)));
+      if (tauriRuntime) void openExternalUrl(info.auth_url).catch(() => setBrowserFailed(true));
       loginStartedAt.current = Math.floor(Date.now() / 1000);
       setLoginCode(null);
       setCodeCopied(false);
@@ -284,7 +299,7 @@ export function AddAccountModal({
       else {
         const message = err instanceof Error ? err.message : String(err);
         setError(message.includes("OAuth login timed out")
-          ? (ru ? "Ссылка входа истекла. Создайте новую и продолжите с сохранёнными полями." : "The sign-in link expired. Generate a new link to continue with the same details.")
+          ? (ru ? "Время ожидания истекло. Создай новую ссылку. Заполненные поля сохранены." : "The sign-in wait timed out. Generate a new link to continue with the same details.")
           : message);
       }
     } finally {
@@ -585,8 +600,15 @@ export function AddAccountModal({
               {oauthPending ? (
                 <>
                   <div className="inline-alert">
-                    <KeyRound size={16} />{t.addAccount.waiting}
+                    <KeyRound size={16} />
+                    {ru ? "Ожидание входа в браузере" : "Waiting for browser sign-in"}
+                    <strong className="oauth-clock" data-urgent={seconds <= 60} role="timer">
+                      {Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, "0")}
+                    </strong>
                   </div>
+                  {browserFailed && <div role="alert" className="setting-hint">{ru
+                    ? "Браузер не открылся. Скопируй ссылку или открой её кнопкой справа."
+                    : "Browser did not open. Copy the link or use the button on the right."}</div>}
                   <div className="sidebar-search" style={{ height: "auto", minHeight: 56 }}>
                     <input type="text" readOnly value={authUrl} aria-label={t.addAccount.authUrl} />
                     <button
@@ -604,7 +626,7 @@ export function AddAccountModal({
                     <button
                       type="button"
                       className="icon-btn icon-btn--md"
-                      onClick={() => void openExternalUrl(authUrl)}
+                      onClick={() => void openExternalUrl(authUrl).catch(() => setBrowserFailed(true))}
                       title={t.addAccount.openLink}
                     >
                       <ExternalLink size={16} />

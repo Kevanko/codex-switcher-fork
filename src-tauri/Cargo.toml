@@ -1,6 +1,6 @@
 [package]
 name = "codex-switcher"
-version = "0.3.32"
+version = "0.3.33"
 description = "Unofficial desktop fork for local Codex account switching and usage tracking"
 authors = ["lampese"]
 edition = "2021"

@@ -287,7 +287,7 @@ pub async fn delete_zcode_account(id: String) -> Result<(), String> {
     super::run_blocking(move || {
         with_store(|store| {
             recover_switch(store.active_zcode_account_id.as_deref())?;
-            crate::backups::before_delete(store)?;
+            crate::backups::before_delete(store, "zcode_accounts", &id)?;
             let before = store.zcode_accounts.len();
             store.zcode_accounts.retain(|a| a.id != id);
             if let Some(map) = store.extra.get_mut("other_usage_v1").and_then(serde_json::Value::as_object_mut) {

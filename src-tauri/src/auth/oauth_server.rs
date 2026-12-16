@@ -178,11 +178,12 @@ pub async fn start_oauth_login(
 
     println!("[OAuth] Server started on port {actual_port}");
     println!("[OAuth] Redirect URI: {redirect_uri}");
-    println!("[OAuth] Auth URL: {auth_url}");
+
 
     let login_info = OAuthLoginInfo {
         auth_url: auth_url.clone(),
         callback_port: actual_port,
+        expires_at_ms: chrono::Utc::now().timestamp_millis() + LOGIN_WAIT_SECS as i64 * 1000,
     };
 
     // Create a channel for the result
@@ -220,7 +221,7 @@ async fn run_oauth_server(
     account_name: String,
     cancelled: Arc<AtomicBool>,
 ) -> Result<OAuthLoginResult> {
-    let timeout = Duration::from_secs(300); // 5 minute timeout
+    let timeout = Duration::from_secs(LOGIN_WAIT_SECS);
     let start = std::time::Instant::now();
 
     loop {
@@ -405,3 +406,5 @@ pub async fn wait_for_oauth_login(
     let result = rx.await.context("OAuth login was cancelled")??;
     Ok(result.account)
 }
+
+const LOGIN_WAIT_SECS: u64 = 300;

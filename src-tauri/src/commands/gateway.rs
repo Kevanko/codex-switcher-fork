@@ -253,7 +253,7 @@ pub async fn rename_gateway_account(id: String, name: String) -> Result<(), Stri
 #[tauri::command]
 pub async fn delete_gateway_account(id: String) -> Result<(), String> {
     super::run_blocking(move || with_store(|store| {
-        crate::backups::before_delete(store)?;
+        crate::backups::before_delete(store, "gateway_accounts", &id)?;
         let before = store.gateway_accounts.len();
         store.gateway_accounts.retain(|a| a.id != id);
         if store.gateway_accounts.len() == before {

@@ -108,6 +108,7 @@ pub async fn delete_cli_profile(id: String) -> Result<(), String> {
     super::run_blocking(move || {
         with_store(|store| {
             let mut all = profiles(store)?;
+            crate::backups::before_delete(store, FIELD, &id)?;
             all.retain(|p| p.id != id);
             if let Some(map) = store.extra.get_mut(DETAILS).and_then(Value::as_object_mut) {
                 for d in map.values_mut().filter(|v| v["keyId"] == id) {

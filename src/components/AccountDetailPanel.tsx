@@ -1,5 +1,6 @@
 import { WebmailButton } from "./WebmailButton";
 import { AccountCard } from "./AccountLayout";
+import { savedMethod, changeMode, modeFor, paidProfile, promptEnabled, changePrompt } from "../lib/background";
 import { warmWindow } from "../lib/usageModel";
 import { type AccountWithUsage, type MailCode } from "../types";
 import {
@@ -331,6 +332,9 @@ export function AccountDetailPanel({
   const [dialog, setDialog] = useState<"warm" | "reset" | null>(null);
   const ru = locale === "ru";
   const warm = quota.enabled(account.id);
+  const [mode, setMode] = useState(() => modeFor(account.id));
+  const [prompt, setPrompt] = useState(() => promptEnabled(account.id));
+  const [modeError, setModeError] = useState(false);
   const available = account.usage?.reset_credits ?? 0;
   const quotaBusy = !!quota.pending || switching || !!account.usageLoading;
   const eligible = account.usage?.reset_credits_applicable;
@@ -381,6 +385,7 @@ export function AccountDetailPanel({
 
   const remaining = getRemainingPercent(account);
   const signInNeeded = needsCodexSignIn(account);
+  const method = signInNeeded ? null : savedMethod(account);
   const planVisual = getDisplayedPlan(account, signInNeeded);
   const isCodex = account.provider === "codex";
   const dead = isAccountDead(account);
@@ -470,15 +475,14 @@ export function AccountDetailPanel({
                 <PlanMark locale={locale} plan={planVisual} lapsed={subscriptionEnded} size={11} />
                 {planVisual.label}
               </span>
-              {account.has_totp_secret ? (
-                <span className="tag tag--2fa" title={locale_label("Код из приложения-аутентификатора", "Authenticator app code", locale)}>
-                  <ShieldCheck size={11} />
-                  {canStartSignIn && isTauriRuntime()
-                    ? locale_label("2FA · АВТОВХОД", "2FA · AUTO SIGN-IN", locale) : "2FA"}
-                </span>
-              ) : account.mail_address && (
-                <span className="tag tag--ok" title={account.mail_address}>
-                  <Mail size={11} /> {locale_label("ПОЧТА · АВТОВХОД", "MAIL · AUTO SIGN-IN", locale)}
+              {isCodex && account.auth_mode === "chat_g_p_t" && (
+                <span className={"tag " + (method === "totp" ? "tag--2fa" : method === "mail" ? "tag--ok" : "login-unconfirmed")}>
+                  {method === "totp" ? <ShieldCheck size={11} /> : method === "mail" ? <Mail size={11} /> : <KeyRound size={11} />}
+                  {signInNeeded ? (ru ? "Нужен вход" : "Sign-in required") :
+                    method === "totp" ? (ru ? "2FA настроена" : "2FA configured") :
+                    method === "mail" ? (ru ? "Почта привязана" : "Mailbox linked") :
+                    method === "password" ? (ru ? "Пароль сохранён" : "Password saved") :
+                    (ru ? "Вход через браузер" : "Browser sign-in")}
                 </span>
               )}
               {!signInNeeded && account.auth_mode === "chat_g_p_t" && tokenExpiry.tone !== "muted" && (
@@ -580,6 +584,40 @@ export function AccountDetailPanel({
                 <span className="meta-key">{locale_label("Был активен", "Last used", locale)}</span>
                 <span className="meta-val">{formatLastUsed(account.last_used_at, locale)}</span>
               </div>
+              {isCodex && account.auth_mode === "chat_g_p_t" && (
+                <section className="poll-settings">
+                  <label className="meta-key" htmlFor="login-mode">{ru ? "Если вход истёк" : "When sign-in expires"}</label>
+                  <select id="login-mode" className="ui-input" value={prompt ? "prompt" : "manual"} onChange={event => {
+                    const enabled = event.currentTarget.value === "prompt";
+                    try { changePrompt(account.id, enabled); setPrompt(enabled); setModeError(false); }
+                    catch { setModeError(true); }
+                  }}>
+                    <option value="manual">{ru ? "Вручную по кнопке" : "Manual sign-in"}</option>
+                    <option value="prompt">{ru ? "Автоматически открыть форму" : "Open sign-in form automatically"}</option>
+                  </select>
+                  {prompt && <span className="setting-hint">{ru ? "Заверши вход в браузере." : "Finish signing in in your browser."}</span>}
+                  <label className="poll-check">
+                    <input type="checkbox" checked={mode === "paid" ? paidProfile(account) : mode !== "off"}
+                      onChange={event => {
+                        const next = event.currentTarget.checked ? "always" : "off";
+                        try { changeMode(account.id, next); setMode(next); setModeError(false); }
+                        catch { setModeError(true); }
+                      }} />
+                    {ru ? "Проверять лимиты" : "Check quota automatically"}
+                  </label>
+                  <div className="setting-hint">
+                    {mode === "paid" ? (ru ? "По тарифу · только с подпиской" : "Default · paid plans only") :
+                      <button type="button" className="link-btn" onClick={() => {
+                        try { changeMode(account.id, "paid"); setMode("paid"); setModeError(false); }
+                        catch { setModeError(true); }
+                      }}>{ru ? "Вернуть проверку по тарифу" : "Use plan default"}</button>}
+                    {mode === "active" ? (ru ? " · только активный" : " · active only") :
+                      mode !== "off" && (mode !== "paid" || paidProfile(account)) &&
+                      (ru ? " · ≈ 5 мин активно, 15 мин в фоне" : " · ≈ 5 min active, 15 min inactive")}
+                  </div>
+                  {modeError && <span role="alert">{ru ? "Не удалось сохранить" : "Could not save setting"}</span>}
+                </section>
+              )}
               {isCodex && (
                 <MailRow key={account.id} account={account} locale={locale} onSave={onSaveSignIn} onFetch={onFetchCode} />
               )}
@@ -628,9 +666,9 @@ export function AccountDetailPanel({
             (warm || (!signInNeeded && !fault && !!warmWindow(account.usage))) && (
             <button type="button" aria-pressed={warm} className="btn btn--ghost btn--md quota-warm"
               disabled={quotaBusy && !warm}
-              title={ru ? "Автопрогрев этого аккаунта при полном лимите" : "Auto warm-up for this account when its quota is full"}
+              title={ru ? "Автопрогрев при полном лимите, в том числе в фоне" : "Auto warm-up at full quota, including while inactive"}
               onClick={() => warm ? quota.toggle(account.id) : setDialog("warm")}>
-              <Flame size={14} /> {ru ? "Прогрев" : "Warm-up"} {warm && <Check size={12} />}
+              <Flame size={14} /> {ru ? "Автопрогрев" : "Auto warm-up"} {warm && <Check size={12} />}
             </button>
           )}
           <span className="dfoot-spacer" />
@@ -745,8 +783,8 @@ export function AccountDetailPanel({
           <div className="config-body quota-confirm">
             <strong>{account.name}</strong>
             {dialog === "warm" ? <p>{ru
-              ? "Когда лимит полный и отсчёт ещё не начался, Switcher отправит короткий запрос модели. Это расходует лимит. Работает и для неактивного профиля, пока открыт Switcher. Один запрос за период."
-              : "When the allowance is full and idle, Switcher sends a short model request. This uses quota, even on a parked profile. Runs at most once per window while Switcher is open."}</p>
+              ? "Когда лимит полный и отсчёт ещё не начался, Switcher отправит короткий запрос модели. Это расходует лимит. Прогрев работает и после переключения на другой аккаунт, независимо от автопроверки. Один запрос за период."
+              : "When the allowance is full and idle, Switcher sends a short model request. This uses quota even after switching away, independently of automatic checks. Runs at most once per window while Switcher is open."}</p>
               : <>
                 <p>{ru ? "Будет использован один сохранённый сброс. Покупки не будет." : "Uses one saved reset. No purchase will be made."}</p>
                 <p>{ru ? "Лимиты по тарифу" : "Plan limits"} · {resetItems.map(item => item.label).join(" · ") || (ru ? "определяет Codex" : "determined by Codex")}</p>

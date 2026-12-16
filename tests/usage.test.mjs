@@ -11,6 +11,57 @@ after(() => vite.close());
 const { getVisibleLimitWindows: windows, getEffectiveRemainingPercent: left, nextQuotaRefreshAt: due, confirmedDeadline } =
   await vite.ssrLoadModule("/src/lib/usageModel.ts");
 
+const { allowsPoll, lastCheck, savedMethod, allowsWarmup, needsPrompt } = await vite.ssrLoadModule("/src/lib/background.ts");
+
+test("background scope excludes paused, signed-out and inactive profiles unless enabled", () => {
+  const active = { ...account, is_active: true };
+  assert.equal(allowsPoll(active, "off"), false);
+  assert.equal(allowsPoll(active, "active"), true);
+  assert.equal(allowsPoll({ ...active, is_active: false }, "active"), false);
+  assert.equal(allowsPoll({ ...active, is_active: false }, "always"), true);
+  assert.equal(allowsPoll({ ...active, deactivated: true }, "always"), false);
+  assert.equal(allowsPoll({ ...active, last_sign_in_issue: "stale" }, "always"), false);
+  assert.equal(allowsPoll({ ...active, provider: "claude" }, "always"), false);
+  assert.equal(lastCheck({cached_usage_updated_at: new Date(5000).toISOString()}, 1), 5000);
+  assert.equal(lastCheck({cached_usage_updated_at: "invalid"}, 100), 100);
+});
+
+test("default quota checks respect current paid plan, expiry and explicit overrides", () => {
+  const a = { ...account, is_active: false };
+  assert.equal(allowsPoll(a, "paid"), true);
+  assert.equal(allowsPoll({...a, subscription_expires_at:"2020-01-01"}, "paid"), false);
+  assert.equal(allowsPoll({...a, usage:{plan_type:"free"}}, "paid"), false);
+  assert.equal(allowsPoll({...a, usage:undefined, cached_usage:{plan_type:"free"}}, "paid"), false);
+  assert.equal(allowsPoll({...a, plan_type:"free"}, "always"), true);
+  assert.equal(allowsPoll(a, "off"), false);
+});
+
+test("only sign-in failures can prompt, never a network failure", () => {
+  for (const issue of ["stale","auth_expired","auth_revoked"]) assert.equal(needsPrompt({...account,last_sign_in_issue:issue}), true);
+  for (const issue of ["unreachable","forbidden",null]) assert.equal(needsPrompt({...account,last_sign_in_issue:issue}), false);
+});
+
+test("saved methods survive restart and 2FA takes priority over a mailbox", () => {
+  const a = { has_login_password: true };
+  assert.equal(savedMethod({}), null);
+  assert.equal(savedMethod(a), "password");
+  assert.equal(savedMethod({ ...a, mail_address: "test@example.org" }), "mail");
+  assert.equal(savedMethod({ ...a, mail_address: "test@example.org", has_totp_secret: true }), "totp");
+  assert.equal(savedMethod({ ...a, last_sign_in_issue: "stale" }), null);
+});
+
+test("warm-up on active and inactive profiles requires explicit opt-in independent of polling", () => {
+  const a = {provider:"codex", is_active:true};
+  assert.equal(allowsPoll(a, "off"), false);
+  assert.equal(allowsWarmup(a, true), true);
+  assert.equal(allowsWarmup(a, false), false);
+  assert.equal(allowsWarmup({...a, is_active:false}, true), true);
+  assert.equal(allowsWarmup({...a, is_active:false}, false), false);
+  assert.equal(allowsWarmup({...a, is_active:false, last_sign_in_issue:"stale"}, true), false);
+  assert.equal(allowsWarmup({...a, provider:"claude"}, true), false);
+  assert.equal(allowsWarmup({...a, deactivated:true}, true), false);
+});
+
 const now = Math.floor(Date.now() / 1000);
 const account = {
   provider: "codex", auth_mode: "chat_g_p_t", plan_type: "plus",

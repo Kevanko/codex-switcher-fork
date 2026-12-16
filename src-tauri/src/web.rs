@@ -110,6 +110,7 @@ pub fn run_lan_server(host: &str, port: u16) -> anyhow::Result<()> {
         .map_err(|err| anyhow::anyhow!("Failed to start HTTP server on {address}: {err}"))?;
     let runtime = Runtime::new().context("Failed to start async runtime")?;
     crate::auth::storage::migrate_local_sign_in_fields().context("Could not protect the local account store")?;
+    crate::backups::start_periodic();
     crate::backups::snapshot_on_startup().context("Could not protect local account backups")?;
     let dist_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("..")

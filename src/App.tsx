@@ -61,7 +61,8 @@ import {
 import { type AccountLook, loadAccountLooks, saveAccountLooks } from "./lib/accountLooks";
 import { LogicalSize } from "@tauri-apps/api/dpi";
 import { type SignInDetails, AccountDetailPanel } from "./components/AccountDetailPanel";
-import { getAccountFault, isAccountDead, getVisibleLimitWindows } from "./lib/usageModel";
+import { needsPrompt, promptChanged, promptEnabled } from "./lib/background";
+import { isAccountDead, getVisibleLimitWindows } from "./lib/usageModel";
 import { getPlanVisual } from "./lib/accountVisuals";
 import {
   Terminal,
@@ -650,10 +651,12 @@ function App() {
     if (!account) return;
     const ru = resolvedLanguage === "ru";
     setAccountAction({
-      title: ru ? `Удалить аккаунт «${account.name}»?` : `Delete “${account.name}”?`,
-      confirm: ru ? "Удалить" : "Delete",
+      title: ru ? `Переместить «${account.name}» в корзину на 30 дней?` : `Move “${account.name}” to trash for 30 days?`,
+      confirm: ru ? "В корзину" : "Move to trash",
       danger: true,
-      run: () => void deleteAccount(accountId).catch((error) => {
+      run: () => void deleteAccount(accountId).then(() => {
+        showWarmupToast(ru ? "Аккаунт в корзине · Настройки → Корзина" : "Account moved to Settings → Trash");
+      }).catch((error) => {
         showWarmupToast(`${ru ? "Ошибка удаления" : "Delete failed"}: ${String(error)}`, true, 9000);
       }),
     });
@@ -679,9 +682,6 @@ function App() {
     const ru = resolvedLanguage === "ru";
     if (usage?.rate_limited) showWarmupToast(t.toast.refreshRateLimited, true);
     else if (usage?.error) showWarmupToast(t.toast.refreshFailed, true);
-    // A linked mailbox can fix an aged-out sign-in right away instead of only telling about it.
-    // Respect the pause set after a failed attempt (phone/2FA pages need a person).
-    else if (usage.from_cache && isTauriRuntime() && account && canAutoSignIn(account) && !autoLoginId && (autoLoginTriedRef.current[account.id] ?? 0) < Date.now()) void runAutoLogin(account);
     // Parked Claude accounts are never contacted on purpose: their replay is normal.
     else if (usage?.from_cache && account?.provider === "claude") showWarmupToast(ru
       ? "Неактивный аккаунт Claude не опрашивается — цифры обновятся после переключения на него"
@@ -717,7 +717,6 @@ function App() {
     await loadAccounts(true);
     setSignInErrors((errors) => ({ ...errors, [accountId]: undefined }));
   };
-  const autoLoginTriedRef = useRef<Record<string, number>>({});
   // State updates land a render late; the ref closes the gap between two starts.
   const autoLoginBusyRef = useRef(false);
   const manualOAuthBusyRef = useRef(false);
@@ -746,36 +745,43 @@ function App() {
     showWarmupToast(ru ? `Автовход «${a.name}»…` : `Auto sign-in “${a.name}”…`);
     try {
       await autoRelogin(a.id);
-      delete autoLoginTriedRef.current[a.id];
+      setSignInErrors(errors => ({ ...errors, [a.id]: undefined }));
       showWarmupToast(ru ? `«${a.name}» снова в строю` : `“${a.name}” is back`);
     } catch (err) {
       const raw = formatWarmupError(err);
       // Another sign-in (manual or automatic) holds the login: not this account's failure.
-      if (raw.startsWith("BUSY:")) { delete autoLoginTriedRef.current[a.id]; return; }
-      const phone = raw.startsWith("PHONE:") || raw.startsWith("DEACTIVATED:");
-      // Do not hammer an account that needs a human: 12 h after a phone request, 2 h otherwise.
-      autoLoginTriedRef.current[a.id] = Date.now() + (phone ? 11.5 : 1.5) * 3_600_000;
+      if (raw.startsWith("BUSY:")) return;
       const message = raw.replace(/^(PHONE|DEACTIVATED):\s*/, "");
       setSignInErrors((errors) => ({ ...errors, [a.id]: message }));
       showWarmupToast(message, true, 9000);
     } finally { autoLoginBusyRef.current = false; setAutoLoginId(null); }
   }, [autoRelogin, formatWarmupError, resolvedLanguage, showWarmupToast]);
 
+  const prompted = useRef(new Set<string>());
+  const lastPrompt = useRef(0);
   useEffect(() => {
-    if (autoLoginId || manualOAuthBusyRef.current || !isTauriRuntime()) return;
-    const now = Date.now();
-    const next = accounts.find((a) =>
-      canAutoSignIn(a) &&
-      // from_cache = parked and its saved sign-in aged out; it never heals on its own.
-      // Not for the active one: Codex refreshes it itself after a switch.
-      (getAccountFault(a) === "auth_revoked" || getAccountFault(a) === "unreachable" || (!getAccountFault(a) && a.usage?.from_cache && !a.is_active)) &&
-      now - (autoLoginTriedRef.current[a.id] ?? 0) > 30 * 60 * 1000
-    );
-    if (next) {
-      autoLoginTriedRef.current[next.id] = now;
-      void runAutoLogin(next);
-    }
-  }, [accounts, autoLoginId, runAutoLogin]);
+    const offer = () => {
+      for (const a of accounts) {
+        if (!needsPrompt(a) || !promptEnabled(a.id)) prompted.current.delete(a.id);
+      }
+      if (!isTauriRuntime() || document.hidden || !document.hasFocus() || !navigator.onLine ||
+          addProvider || reauthAccount || autoLoginId || switchingId || isSettingsOpen || share ||
+          manualOAuthBusyRef.current || document.querySelector("dialog[open]") ||
+          Date.now() - lastPrompt.current < 60000) return;
+      const a = accounts.find(row => needsPrompt(row) && promptEnabled(row.id) && !prompted.current.has(row.id));
+      if (!a) return;
+      prompted.current.add(a.id);
+      lastPrompt.current = Date.now();
+      setReauthAccount(a);
+    };
+    offer();
+    window.addEventListener("focus", offer);
+    window.addEventListener(promptChanged, offer);
+    return () => {
+      window.removeEventListener("focus", offer);
+      window.removeEventListener(promptChanged, offer);
+    };
+  }, [accounts, addProvider, reauthAccount, autoLoginId, switchingId, isSettingsOpen, share]);
 
   const handleExportSlimText = async () => {
     setConfigModalMode("slim_export"); setConfigModalError(null); setConfigPayload(""); setConfigCopied(false); setIsConfigModalOpen(true);
@@ -1228,7 +1234,7 @@ function App() {
                 const id = effectiveSelectedAccount.id;
                 invokeBackend("clear_account_deactivated", { accountId: id })
                   .then(() => loadAccounts())
-                  .then((list) => refreshUsage(list))
+                  .then((list) => refreshUsage(list.filter(a => a.id === id)))
                   .catch((err) => showWarmupToast(formatWarmupError(err), true));
               }}
               autoLoginBusy={autoLoginId !== null}

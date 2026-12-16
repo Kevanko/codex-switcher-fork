@@ -233,6 +233,8 @@ export function SettingsPanel({
             </div>
           </div>
 
+          <BackupsList ru={ru} onRestored={onBackupsRestored} onToast={onToast} />
+
           {/* Tray mode */}
           <div className="setting">
             <div className="setting-label">{t.settings.trayMode}</div>
@@ -263,8 +265,6 @@ export function SettingsPanel({
                 <FolderInput size={14} /> {isImportingFull ? t.settings.importingBackup : t.settings.importBackup}
               </button>
             </div>
-            <div className="setting-label backup-heading">{ru ? "Локальные снимки" : "Local snapshots"}</div>
-            <BackupsList ru={ru} onRestored={onBackupsRestored} onToast={onToast} />
           </div>
 
           <div className="setting">

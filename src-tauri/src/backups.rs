@@ -12,7 +12,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[path = "trash.rs"]
+pub(crate) mod trash;
+
 const KEEP: usize = 30;
+const KEEP_AUTOMATIC: usize = 10;
 const ACCOUNTS: &str = "accounts.json";
 const MANIFEST: &str = "manifest.json";
 
@@ -50,13 +54,13 @@ pub fn create(reason: &str) -> Result<BackupInfo> {
 }
 
 /// A destructive operation may only proceed after a readable, matching snapshot.
-pub(crate) fn before_delete(store: &AccountsStore) -> Result<()> {
+pub(crate) fn before_delete(store: &AccountsStore, field: &str, id: &str) -> Result<()> {
     (|| -> Result<()> {
         let info = snapshot(store, "before-delete", None)?;
         let bytes = fs::read(folder(&info.id)?.join(ACCOUNTS))?;
         let saved = crate::auth::credential_storage::decode(&bytes)?;
         anyhow::ensure!(serde_json::to_value(saved)? == serde_json::to_value(store)?, "Snapshot mismatch");
-        Ok(())
+        trash::capture(store, field, id)
     })().context("Удаление отменено. Не удалось проверить резервную копию")
 }
 
@@ -74,11 +78,29 @@ pub(crate) fn snapshot_on_startup() -> Result<()> {
                 }
             }
         }
-        if store.profile_count() > 0 {
-            checkpoint(store, "automatic")?;
-        }
+        maintain(store)?;
         Ok(((), false))
     })
+}
+
+fn maintain(store: &AccountsStore) -> Result<()> {
+    trash::expire()?;
+    if store.profile_count() > 0 {
+        checkpoint(store, "automatic")?;
+    }
+    Ok(())
+}
+
+pub(crate) fn start_periodic() {
+    std::thread::spawn(|| loop {
+        std::thread::sleep(std::time::Duration::from_secs(6 * 3600));
+        if let Err(error) = with_store(|store| {
+            maintain(store)?;
+            Ok(((), false))
+        }) {
+            crate::applog::log("WARN", &format!("Periodic backup: {error:#}"));
+        }
+    });
 }
 
 // Compare recovery data only. Keep the actual snapshot complete, including
@@ -205,7 +227,7 @@ fn prune(protect: Option<&str>) -> Result<()> {
         for old in all
             .iter()
             .filter(|id| id.ends_with("-automatic") == automatic)
-            .skip(KEEP)
+            .skip(if automatic { KEEP_AUTOMATIC } else { KEEP })
             .filter(|old| Some(old.as_str()) != protect)
         {
             let _ = fs::remove_dir_all(base.join(old));
@@ -363,6 +385,28 @@ pub(crate) fn merge(store: &mut AccountsStore, restored: AccountsStore) -> bool 
         }
     }
     for (key, value) in restored.extra {
+        if matches!(key.as_str(), "linked_accounts_v1" | "cli_profiles_v1") {
+            if let (Some(rows), Some(incoming)) = (store.extra.get_mut(&key).and_then(Value::as_array_mut), value.as_array()) {
+                for row in incoming {
+                    if row["id"].is_string() && !rows.iter().any(|r| r["id"] == row["id"]) {
+                        rows.push(row.clone());
+                        changed = true;
+                    }
+                }
+                continue;
+            }
+        }
+        if key == "other_usage_v1" {
+            if let (Some(rows), Some(incoming)) = (store.extra.get_mut(&key).and_then(Value::as_object_mut), value.as_object()) {
+                for (id, row) in incoming {
+                    if !rows.contains_key(id) {
+                        rows.insert(id.clone(), row.clone());
+                        changed = true;
+                    }
+                }
+                continue;
+            }
+        }
         if let serde_json::map::Entry::Vacant(entry) = store.extra.entry(key) {
             entry.insert(value);
             changed = true;
@@ -451,6 +495,96 @@ mod tests {
             checkpoint(&store, "automatic")?;
             assert_eq!(ids(&root()?)?.len(), index + 2);
         }
+        Ok(())
+    }
+
+    // A single undo must not roll back adjacent profiles, bindings or the current session.
+    #[test]
+    fn trash_roundtrip_is_selective_and_expires() -> Result<()> {
+        let _env = crate::TEST_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let fixture = tempfile::tempdir()?;
+        let _home = HomeGuard::set(fixture.path());
+        let mut target = account("gone", "private-fixture-key");
+        for key in SHARE_BINDINGS { target[*key] = json!("fixture-secret"); }
+        let store = json!({"accounts":[target,account("stay","old"),account("other","test")],
+            "active_account_id":"stay","masked_account_ids":["gone"]});
+        fs::write(fixture.path().join(ACCOUNTS),serde_json::to_vec(&store)?)?;
+        crate::auth::remove_account("gone")?;
+        crate::auth::remove_account("other")?;
+        with_store(|s| { s.accounts[0].name="fresh".into(); Ok(((),true)) })?;
+        let rows = trash::list()?;
+        assert_eq!(rows.len(),2);
+        let public = serde_json::to_string(&rows)?;
+        assert!(!public.contains("fixture-secret") && !public.contains("private-fixture-key"));
+        let id = &rows.iter().find(|r| r.name=="gone").unwrap().id;
+        assert!(trash::recover("../bad").is_err());
+        trash::recover(id)?;
+        assert!(trash::recover(id).is_err());
+        let live = crate::auth::load_accounts()?;
+        assert_eq!(live.accounts.len(),2);
+        assert_eq!(live.active_account_id.as_deref(),Some("stay"));
+        assert_eq!(live.accounts[0].name,"fresh");
+        assert_eq!(live.accounts[1].id,"gone");
+        for key in SHARE_BINDINGS { assert_eq!(live.accounts[1].extra[*key],"fixture-secret"); }
+        assert!(live.masked_account_ids.contains(&"gone".to_owned()));
+        let dir = trash::dir()?;
+        let left = &trash::list()?[0].id;
+        let expired = format!("1-{}",uuid::Uuid::new_v4());
+        fs::rename(dir.join(left),dir.join(&expired))?;
+        assert!(trash::recover(&expired).is_err());
+        maintain(&live)?;
+        assert!(!dir.join(expired).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn trash_preserves_cli_links_and_conflicting_live_profiles() -> Result<()> {
+        let _env = crate::TEST_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let fixture = tempfile::tempdir()?;
+        let _home = HomeGuard::set(fixture.path());
+        let field = "cli_profiles_v1";
+        let live = json!({"accounts":[], "cli_profiles_v1":[{"id":"cli","name":"key","key":"old"}],
+            "other_usage_v1":{"svc":{"email":"sample","keyId":"cli"}}});
+        fs::write(fixture.path().join(ACCOUNTS),serde_json::to_vec(&live)?)?;
+        with_store(|s| {
+            before_delete(s, field, "cli")?;
+            s.extra[field][0]["key"] = json!("fresh");
+            Ok(((),true))
+        })?;
+        let id = &trash::list()?[0].id;
+        assert!(trash::recover(id).is_err());
+        assert_eq!(crate::auth::load_accounts()?.extra[field][0]["key"],"fresh");
+        with_store(|s| {
+            s.extra[field] = json!([]);
+            s.extra["other_usage_v1"]["svc"]["keyId"] = json!("");
+            Ok(((),true))
+        })?;
+        trash::recover(id)?;
+        let saved=crate::auth::load_accounts()?;
+        assert_eq!(saved.extra[field],live[field]);
+        assert_eq!(saved.extra["other_usage_v1"],live["other_usage_v1"]);
+        Ok(())
+    }
+
+    #[test]
+    fn periodic_points_are_bounded_and_keep_manual_snapshots() -> Result<()> {
+        let _env = crate::TEST_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let fixture = tempfile::tempdir()?;
+        let _home = HomeGuard::set(fixture.path());
+        let mut store: AccountsStore = serde_json::from_value(json!({"accounts":[account("fixture","key")]}))?;
+        let manual = snapshot(&store, "manual", None)?;
+        for n in 0..KEEP_AUTOMATIC+3 {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            store.accounts[0].name = format!("updated-{n}");
+            maintain(&store)?;
+        }
+        maintain(&store)?;
+        let points = list()?;
+        assert_eq!(points.len(), KEEP_AUTOMATIC+1);
+        assert!(points.iter().any(|p| p.id==manual.id));
+        let newest=points.iter().find(|p|p.reason=="automatic").unwrap();
+        let data=fs::read(folder(&newest.id)?.join(ACCOUNTS))?;
+        assert_eq!(crate::auth::credential_storage::decode(&data)?.accounts[0].name,store.accounts[0].name);
         Ok(())
     }
 

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Archive, ChevronLeft, ChevronRight, RotateCcw, Trash2 } from "lucide-react";
-import { invokeBackend } from "../lib/platform";
+import { invokeBackend, isTauriRuntime } from "../lib/platform";
 
 const PAGE = 10;
 
@@ -62,8 +62,85 @@ function Pager({ page, total, onChange, ru }: { page: number; total: number; onC
   );
 }
 
-// Snapshots of accounts.json, newest first, ten per page.
-export function BackupsList({ ru, onRestored, onToast }: Props) {
+interface DeletedProfile {
+  id: string;
+  name: string;
+  service: string;
+  deleted: number;
+  expires: number;
+  present: boolean;
+}
+
+function Trash({ ru, onRestored, onToast, revision }: Props & { revision: number }) {
+  const [rows, setRows] = useState<DeletedProfile[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [confirm, setConfirm] = useState("");
+  const [failed, setFailed] = useState(false);
+  const [open, setOpen] = useState(false);
+  const date = (seconds: number) => new Date(seconds * 1000).toLocaleDateString(ru ? "ru-RU" : "en-US", { day: "numeric", month: "short" });
+
+  useEffect(() => {
+    let current = true;
+    invokeBackend<DeletedProfile[]>("list_trash").then(items => {
+      if (current) { setRows(items); setFailed(false); }
+    }).catch(() => { if (current) setFailed(true); });
+    return () => { current = false; };
+  }, [open, revision]);
+
+  const change = async (id: string, restore: boolean) => {
+    setBusy(true);
+    try {
+      await invokeBackend(restore ? "restore_trashed" : "forget_trashed", { id });
+      setRows(items => items.filter(item => item.id !== id));
+      if (restore) {
+        onRestored();
+        onToast(ru ? "Профиль восстановлен" : "Profile restored");
+      }
+    } catch {
+      onToast(ru ? "Не удалось изменить корзину. Проверь, не восстановлен ли профиль." : "Could not update trash. Check whether the profile is already restored.", true);
+    } finally { setBusy(false); setConfirm(""); }
+  };
+
+  return <details className="recovery-group" onToggle={event => { setOpen(event.currentTarget.open); setConfirm(""); }}>
+    <summary><Trash2 size={15} />{ru ? "Корзина" : "Trash"}<span>{failed ? "!" : rows.length}</span></summary>
+    <div className="backup-section">
+      <div className="setting-hint">{ru ? "Удалённые профили хранятся 30 дней. Восстановление вернёт сохранённые данные входа и не переключит текущий аккаунт." : "Deleted profiles stay here for 30 days. Restore includes saved sign-in data and keeps the current account active."}</div>
+      {failed ? <div role="alert">{ru ? "Не удалось прочитать корзину" : "Could not read trash"}</div> :
+        !rows.length && <div className="setting-hint">{ru ? "Корзина пуста" : "Trash is empty"}</div>}
+      {rows.map(item => <div key={item.id} className="backup-row">
+        <div className="backup-main">
+          <strong className="backup-name">{item.name}</strong>
+          <span className="backup-meta">{item.service} · {date(item.deleted)} → {date(item.expires)}</span>
+        </div>
+        {confirm === item.id ? <div className="backup-confirm">
+          <span className="backup-confirm-text">{ru ? "Убрать из корзины? Снимки останутся." : "Remove from trash? Snapshots will remain."}</span>
+          <button type="button" className="btn btn--ghost btn--sm" disabled={busy} onClick={() => setConfirm("")}>{ru ? "Отмена" : "Cancel"}</button>
+          <button type="button" className="btn btn--danger btn--sm" disabled={busy} onClick={() => void change(item.id, false)}>{ru ? "Удалить" : "Remove"}</button>
+        </div> : <div className="backup-actions">
+          <button type="button" className="btn btn--ghost btn--sm" disabled={busy || item.present} onClick={() => void change(item.id, true)}>
+            <RotateCcw size={13} />{item.present ? (ru ? "Уже в списке" : "Already saved") : (ru ? "Восстановить" : "Restore")}
+          </button>
+          <button type="button" className="icon-btn icon-btn--sm" disabled={busy} aria-label={ru ? "Убрать из корзины" : "Remove from trash"} onClick={() => setConfirm(item.id)}><Trash2 size={13} /></button>
+        </div>}
+      </div>)}
+    </div>
+  </details>;
+}
+
+export function BackupsList(props: Props) {
+  const [revision, setRevision] = useState(0);
+  const [history, setHistory] = useState(false);
+  if (!isTauriRuntime()) return null;
+  const refresh = () => { setRevision(n => n + 1); props.onRestored(); };
+  return <div className="backup-section">
+    <Trash revision={revision} {...props} onRestored={refresh} />
+    <details className="recovery-group" onToggle={event => setHistory(event.currentTarget.open)}>
+      <summary><Archive size={15} />{props.ru ? "Резервные копии" : "Backups"}</summary>
+      {history && <Snapshots key={revision} {...props} onRestored={refresh} />}
+    </details>
+  </div>;
+}
+function Snapshots({ ru, onRestored, onToast }: Props) {
   const [backups, setBackups] = useState<BackupItem[]>([]);
   const [page, setPage] = useState(0);
   const [busy, setBusy] = useState(false);
@@ -136,8 +213,8 @@ export function BackupsList({ ru, onRestored, onToast }: Props) {
       </button>
       <div className="setting-hint">
         {ru
-          ? "Снимки создаются при запуске и изменении привязок. Новые снимки хранятся отдельно от программы. При восстановлении добавляются недостающие аккаунты и привязки."
-          : "Snapshots are created at startup and when saved credentials change. New snapshots live outside the app folder. Restore adds missing accounts and credentials."}
+          ? "Проверка при запуске и каждые 6 часов. Изменения паролей, почты и 2FA сохраняются сразу. Хранятся 10 автокопий. Восстановление добавит все недостающие профили и привязки."
+          : "Checked on startup and every 6 hours. Password, mailbox and 2FA changes are saved immediately. The last 10 automatic copies are kept. Restore adds all missing profiles and credentials."}
       </div>
       <div className="setting-hint" role="note">
         {ru

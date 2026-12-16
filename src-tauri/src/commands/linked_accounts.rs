@@ -174,6 +174,7 @@ pub async fn set_account_link(id: String, save: bool) -> Result<(), String> {
                 }
                 links.push(item);
             } else {
+                crate::backups::before_delete(store, LINKS, &id)?;
                 links.retain(|v| v.id != id);
                 if let Some(map) = store
                     .extra
